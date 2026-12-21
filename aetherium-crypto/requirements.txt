@@ -8,4 +8,4 @@ cryptography>=42.0.0          # X25519 (RFC 7748)
 # stub can be enabled with AETHERIUM_ALLOW_STUB=1.
 
 # -- Development & testing ----------------------------------------------------
-pytest>=7.4.0
+pytest>=9.2.0
