@@ -1,4 +1,4 @@
-//! Scénarios de bout en bout du moteur (base SQLite réelle, exécuteur simulé).
+//! Scénarios de bout en bout du moteur (MongoDB réel, exécuteur simulé).
 
 #![allow(clippy::unwrap_used)]
 

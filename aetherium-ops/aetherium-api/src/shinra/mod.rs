@@ -17,12 +17,11 @@ use axum::routing::{delete, get, post};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::SqlitePool;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
 pub struct ShinraState {
-    pub pool: SqlitePool,
+    pub pool: mongodb::Database,
     pub docker: docker::ContainerManager,
     pub bus: broadcast::Sender<Value>,
     config: Arc<Config>,
@@ -30,11 +29,11 @@ pub struct ShinraState {
 
 impl ShinraState {
     pub async fn new(config: Arc<Config>) -> anyhow::Result<Self> {
-        let database_url = config
-            .shinra_database_url
-            .clone()
-            .unwrap_or_else(|| "sqlite:shinra_defense.db?mode=rwc".to_string());
-        let pool = store::connect(&database_url).await?;
+        let url = config
+            .mongodb_url
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("AETHERIUM_MONGODB_URL n'est pas défini"))?;
+        let pool = store::connect(url).await?;
         let data_dir = config
             .shinra_data_dir
             .clone()

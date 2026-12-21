@@ -2,7 +2,7 @@
   "name": "aetherium-react",
   "private": true,
   "version": "0.0.0",
-  "description": "Console web d'Aetherium (socle, Coolify, Shinra) avec mode démo",
+  "description": "Console web d'Aetherium (socle, Shinra, observabilité)",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

@@ -7,10 +7,8 @@ export default function CommandPalette({
   onToggleTheme,
   onRefresh,
   theme,
-  apps = [],
   environments = [],
   operations = [],
-  onSelectApp,
   onNewSocleOp,
   onSelectOp,
 }) {
@@ -31,11 +29,8 @@ export default function CommandPalette({
   const commands = useMemo(() => {
     const list = [
       { id: 'nav-overview', group: 'Navigation', label: 'Aller à Pilotage', hint: 'Vue d’ensemble', run: () => onNavigate('overview') },
-      { id: 'nav-apps', group: 'Navigation', label: 'Aller à Workloads · Applications', hint: 'Coolify', run: () => onNavigate('workloads', 'apps') },
       { id: 'nav-socle', group: 'Navigation', label: 'Aller à Workloads · Socle', hint: 'Kubernetes & RHEL', run: () => onNavigate('workloads', 'socle') },
-      { id: 'nav-queue', group: 'Navigation', label: 'Aller à Workloads · File d’exécution', hint: 'Déploiements & Opérations', run: () => onNavigate('workloads', 'queue') },
-      { id: 'nav-projects', group: 'Navigation', label: 'Aller à Workloads · Projets Coolify', hint: 'Coolify CRUD', run: () => onNavigate('workloads', 'projects') },
-      { id: 'nav-servers', group: 'Navigation', label: 'Aller à Workloads · Serveurs Coolify', hint: 'SSH & Rôles', run: () => onNavigate('workloads', 'servers') },
+      { id: 'nav-queue', group: 'Navigation', label: 'Aller à Workloads · File d’exécution', hint: 'Opérations Socle', run: () => onNavigate('workloads', 'queue') },
       { id: 'nav-socleops', group: 'Navigation', label: 'Aller à Socle Ops', hint: 'Releases, incidents, backups, gouvernance', run: () => onNavigate('socleops') },
       { id: 'nav-shinra', group: 'Navigation', label: 'Aller à Shinra', hint: 'Honeypots, eBPF, RAG, conteneurs', run: () => onNavigate('shinra') },
       { id: 'nav-observability', group: 'Navigation', label: 'Aller à Observabilité', hint: 'Prometheus, Alertmanager, Grafana, Sentry', run: () => onNavigate('observability') },
@@ -45,19 +40,6 @@ export default function CommandPalette({
       { id: 'act-refresh', group: 'Actions', label: 'Actualiser les données', hint: 'Synchroniser', run: () => onRefresh?.() },
       { id: 'act-theme', group: 'Apparence', label: theme === 'dark' ? 'Passer au thème Clair (Alabaster)' : 'Passer au thème Sombre (Obsidian)', hint: 'Thème', run: () => onToggleTheme?.() },
     ]
-
-    apps.forEach((app) => {
-      list.push({
-        id: `app-${app.uuid}`,
-        group: 'Applications Coolify',
-        label: app.name || app.uuid,
-        hint: app.status || 'application',
-        run: () => {
-          onNavigate('workloads', 'apps')
-          onSelectApp?.(app)
-        },
-      })
-    })
 
     environments.forEach((env) => {
       list.push({
@@ -85,7 +67,7 @@ export default function CommandPalette({
     const needle = query.trim().toLowerCase()
     if (!needle) return list
     return list.filter((item) => [item.label, item.group, item.hint].some((v) => String(v || '').toLowerCase().includes(needle)))
-  }, [apps, environments, operations, query, theme, onNavigate, onToggleTheme, onRefresh, onSelectApp, onNewSocleOp, onSelectOp])
+  }, [environments, operations, query, theme, onNavigate, onToggleTheme, onRefresh, onNewSocleOp, onSelectOp])
 
   useEffect(() => {
     if (!open) return

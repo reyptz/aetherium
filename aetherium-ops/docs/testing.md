@@ -7,8 +7,8 @@ Toutes les commandes se lancent depuis la racine du dépôt ; la CI
 
 ```bash
 make socle-lint                 # cargo fmt --check + clippy -D warnings
-make socle-test                 # tests unitaires et scénarios de bout en bout (SQLite)
-SOCLE_TEST_POSTGRES_URL=postgres://user:pass@localhost:5432/socle   cargo test --manifest-path aetherium-api/Cargo.toml -p socle --test engine --test api   # mêmes scénarios sur PostgreSQL
+make mongo-up                   # MongoDB en replica set sur 127.0.0.1:27017
+AETHERIUM_TEST_MONGODB_URL="mongodb://127.0.0.1:27017/?directConnection=true" make socle-test   # tests unitaires et scénarios de bout en bout
 make socle-validate             # socle.yaml : schéma strict et références croisées
 ```
 

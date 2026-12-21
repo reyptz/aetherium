@@ -1,13 +1,25 @@
-//! Persistance SQLite du moteur Shinra (port de `database.py`).
+//! Persistance MongoDB du moteur Shinra.
+//!
+//! Les identifiants restent des entiers croissants (ils apparaissent dans
+//! l'API et dans les événements eBPF) : ils sont attribués par la collection
+//! `shinra_counters`.
 
-use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use anyhow::{Context, Result, anyhow};
+use chrono::{DateTime, SecondsFormat, Utc};
+use mongodb::bson::{Bson, Document, doc};
+use mongodb::options::{ClientOptions, IndexOptions, ReturnDocument};
+use mongodb::{Client, Collection, Database, IndexModel};
 use serde::Serialize;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{FromRow, SqlitePool};
-use std::str::FromStr;
+use std::time::Duration;
 
-#[derive(Debug, Clone, FromRow, Serialize)]
+pub const HONEYPOTS: &str = "shinra_honeypots";
+pub const EVENTS: &str = "shinra_events_ebpf";
+pub const ARTIFACTS: &str = "shinra_artifacts";
+pub const VECTORS: &str = "shinra_vectors_rag";
+const COUNTERS: &str = "shinra_counters";
+const DEFAULT_DATABASE: &str = "aetherium";
+
+#[derive(Debug, Clone, Serialize)]
 pub struct Honeypot {
     pub id: i64,
     pub r#type: String,
@@ -17,7 +29,7 @@ pub struct Honeypot {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, FromRow, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct EbpfEvent {
     pub id: i64,
     pub timestamp: DateTime<Utc>,
@@ -30,7 +42,7 @@ pub struct EbpfEvent {
     pub honeypot_id: Option<i64>,
 }
 
-#[derive(Debug, Clone, FromRow, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Artifact {
     pub id: i64,
     pub event_id: i64,
@@ -40,142 +52,230 @@ pub struct Artifact {
     pub extracted_at: DateTime<Utc>,
 }
 
-pub async fn connect(database_url: &str) -> Result<SqlitePool> {
-    let options = SqliteConnectOptions::from_str(database_url)
-        .context("URL SQLite Shinra invalide")?
-        .create_if_missing(true);
-    let pool = SqlitePoolOptions::new()
-        .max_connections(8)
-        .connect_with(options)
-        .await
-        .context("connexion SQLite Shinra impossible")?;
-    init(&pool).await?;
-    Ok(pool)
+/// Horodatage de largeur fixe : l'ordre lexicographique est chronologique.
+pub fn ts(t: &DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
-async fn init(pool: &SqlitePool) -> Result<()> {
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS honeypots (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            type TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'active',
-            endpoint TEXT NOT NULL,
-            container_id TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS events_ebpf (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp TEXT NOT NULL,
-            pid INTEGER NOT NULL,
-            uid INTEGER NOT NULL,
-            comm TEXT NOT NULL,
-            syscall TEXT NOT NULL,
-            target TEXT NOT NULL,
-            syscall_type INTEGER NOT NULL,
-            honeypot_id INTEGER REFERENCES honeypots(id)
-        )",
-    )
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS artifacts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            event_id INTEGER NOT NULL REFERENCES events_ebpf(id),
-            artifact_type TEXT NOT NULL,
-            value TEXT NOT NULL,
-            confidence REAL NOT NULL DEFAULT 0,
-            extracted_at TEXT NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS vectors_rag (
-            id TEXT PRIMARY KEY,
-            embedding TEXT NOT NULL,
-            context TEXT NOT NULL,
-            artifact_type TEXT NOT NULL,
-            value TEXT NOT NULL DEFAULT '',
-            similarity_threshold REAL NOT NULL DEFAULT 0.8,
-            created_at TEXT NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await?;
-    // Migration douce pour les bases créées avant l'ajout de `value`.
-    let _ = sqlx::query("ALTER TABLE vectors_rag ADD COLUMN value TEXT NOT NULL DEFAULT ''")
-        .execute(pool)
-        .await;
+pub fn parse_ts(d: &Document, key: &str) -> Result<DateTime<Utc>> {
+    let s = d.get_str(key).with_context(|| format!("champ {key}"))?;
+    Ok(DateTime::parse_from_rfc3339(s)
+        .with_context(|| format!("horodatage invalide ({s})"))?
+        .with_timezone(&Utc))
+}
+
+pub fn get_i64(d: &Document, key: &str) -> Result<i64> {
+    match d.get(key) {
+        Some(Bson::Int64(v)) => Ok(*v),
+        Some(Bson::Int32(v)) => Ok(i64::from(*v)),
+        other => Err(anyhow!("champ {key} : entier attendu, {other:?}")),
+    }
+}
+
+fn get_opt_i64(d: &Document, key: &str) -> Option<i64> {
+    get_i64(d, key).ok()
+}
+
+pub fn get_string(d: &Document, key: &str) -> Result<String> {
+    Ok(d.get_str(key)
+        .with_context(|| format!("champ {key}"))?
+        .to_string())
+}
+
+fn get_f64(d: &Document, key: &str) -> f64 {
+    match d.get(key) {
+        Some(Bson::Double(v)) => *v,
+        Some(Bson::Int32(v)) => f64::from(*v),
+        Some(Bson::Int64(v)) => *v as f64,
+        _ => 0.0,
+    }
+}
+
+pub fn coll(db: &Database, name: &str) -> Collection<Document> {
+    db.collection(name)
+}
+
+/// Documents correspondant au filtre, dans l'ordre demandé.
+pub async fn find_all(
+    db: &Database,
+    name: &str,
+    filter: Document,
+    sort: Document,
+    limit: Option<i64>,
+) -> Result<Vec<Document>> {
+    let collection = coll(db, name);
+    let mut find = collection.find(filter).sort(sort);
+    if let Some(l) = limit {
+        find = find.limit(l);
+    }
+    let mut cursor = find.await?;
+    let mut out = Vec::new();
+    while cursor.advance().await? {
+        out.push(cursor.deserialize_current()?);
+    }
+    Ok(out)
+}
+
+/// Se connecte à MongoDB. La base est celle du chemin de l'URL, sinon
+/// `aetherium` (la même que le moteur socle : collections préfixées).
+pub async fn connect(url: &str) -> Result<Database> {
+    let mut options = ClientOptions::parse(url)
+        .await
+        .context("URL MongoDB invalide")?;
+    options
+        .app_name
+        .get_or_insert_with(|| "aetherium-shinra".into());
+    options
+        .server_selection_timeout
+        .get_or_insert(Duration::from_secs(10));
+    let name = options
+        .default_database
+        .clone()
+        .unwrap_or_else(|| DEFAULT_DATABASE.into());
+    let db = Client::with_options(options)?.database(&name);
+    db.run_command(doc! { "ping": 1 })
+        .await
+        .context("connexion MongoDB impossible")?;
+    init(&db).await?;
+    Ok(db)
+}
+
+async fn index(db: &Database, name: &str, keys: Document) -> Result<()> {
+    let model = IndexModel::builder()
+        .keys(keys)
+        .options(IndexOptions::builder().build())
+        .build();
+    coll(db, name).create_index(model).await?;
     Ok(())
 }
 
+async fn init(db: &Database) -> Result<()> {
+    index(db, HONEYPOTS, doc! { "status": 1 }).await?;
+    index(db, EVENTS, doc! { "timestamp": -1, "_id": -1 }).await?;
+    index(
+        db,
+        ARTIFACTS,
+        doc! { "artifact_type": 1, "extracted_at": -1 },
+    )
+    .await?;
+    index(db, VECTORS, doc! { "artifact_type": 1 }).await?;
+    Ok(())
+}
+
+/// Prochain identifiant entier de la séquence `name`.
+async fn next_id(db: &Database, name: &str) -> Result<i64> {
+    let counter = coll(db, COUNTERS)
+        .find_one_and_update(doc! { "_id": name }, doc! { "$inc": { "seq": 1_i64 } })
+        .upsert(true)
+        .return_document(ReturnDocument::After)
+        .await?
+        .ok_or_else(|| anyhow!("compteur {name} indisponible"))?;
+    get_i64(&counter, "seq")
+}
+
+fn honeypot(d: &Document) -> Result<Honeypot> {
+    Ok(Honeypot {
+        id: get_i64(d, "_id")?,
+        r#type: get_string(d, "type")?,
+        status: get_string(d, "status")?,
+        endpoint: get_string(d, "endpoint")?,
+        container_id: d.get_str("container_id").ok().map(str::to_string),
+        created_at: parse_ts(d, "created_at")?,
+    })
+}
+
+fn event(d: &Document) -> Result<EbpfEvent> {
+    Ok(EbpfEvent {
+        id: get_i64(d, "_id")?,
+        timestamp: parse_ts(d, "timestamp")?,
+        pid: get_i64(d, "pid")?,
+        uid: get_i64(d, "uid")?,
+        comm: get_string(d, "comm")?,
+        syscall: get_string(d, "syscall")?,
+        target: get_string(d, "target")?,
+        syscall_type: get_i64(d, "syscall_type")?,
+        honeypot_id: get_opt_i64(d, "honeypot_id"),
+    })
+}
+
+fn artifact(d: &Document) -> Result<Artifact> {
+    Ok(Artifact {
+        id: get_i64(d, "_id")?,
+        event_id: get_i64(d, "event_id")?,
+        artifact_type: get_string(d, "artifact_type")?,
+        value: get_string(d, "value")?,
+        confidence: get_f64(d, "confidence"),
+        extracted_at: parse_ts(d, "extracted_at")?,
+    })
+}
+
 pub async fn create_honeypot(
-    pool: &SqlitePool,
+    db: &Database,
     kind: &str,
     endpoint: &str,
     container_id: Option<&str>,
 ) -> Result<Honeypot> {
-    let now = Utc::now();
-    let id = sqlx::query_scalar::<_, i64>(
-        "INSERT INTO honeypots (type, status, endpoint, container_id, created_at, updated_at)
-         VALUES (?, 'active', ?, ?, ?, ?) RETURNING id",
+    let now = ts(&Utc::now());
+    let id = next_id(db, HONEYPOTS).await?;
+    coll(db, HONEYPOTS)
+        .insert_one(doc! {
+            "_id": id,
+            "type": kind,
+            "status": "active",
+            "endpoint": endpoint,
+            "container_id": container_id,
+            "created_at": &now,
+            "updated_at": &now,
+        })
+        .await?;
+    get_honeypot(db, id).await
+}
+
+pub async fn get_honeypot(db: &Database, id: i64) -> Result<Honeypot> {
+    let d = coll(db, HONEYPOTS)
+        .find_one(doc! { "_id": id })
+        .await?
+        .context("honeypot introuvable")?;
+    honeypot(&d)
+}
+
+pub async fn list_active_honeypots(db: &Database) -> Result<Vec<Honeypot>> {
+    find_all(
+        db,
+        HONEYPOTS,
+        doc! { "status": "active" },
+        doc! { "_id": 1 },
+        None,
     )
-    .bind(kind)
-    .bind(endpoint)
-    .bind(container_id)
-    .bind(now.to_rfc3339())
-    .bind(now.to_rfc3339())
-    .fetch_one(pool)
-    .await?;
-    get_honeypot(pool, id).await
+    .await?
+    .iter()
+    .map(honeypot)
+    .collect()
 }
 
-pub async fn get_honeypot(pool: &SqlitePool, id: i64) -> Result<Honeypot> {
-    sqlx::query_as::<_, Honeypot>("SELECT * FROM honeypots WHERE id = ?")
-        .bind(id)
-        .fetch_one(pool)
-        .await
-        .context("honeypot introuvable")
-}
-
-pub async fn list_active_honeypots(pool: &SqlitePool) -> Result<Vec<Honeypot>> {
-    Ok(
-        sqlx::query_as::<_, Honeypot>(
-            "SELECT * FROM honeypots WHERE status = 'active' ORDER BY id",
+pub async fn set_honeypot_status(db: &Database, id: i64, status: &str) -> Result<()> {
+    coll(db, HONEYPOTS)
+        .update_one(
+            doc! { "_id": id },
+            doc! { "$set": { "status": status, "updated_at": ts(&Utc::now()) } },
         )
-        .fetch_all(pool)
-        .await?,
-    )
-}
-
-pub async fn set_honeypot_status(pool: &SqlitePool, id: i64, status: &str) -> Result<()> {
-    sqlx::query("UPDATE honeypots SET status = ?, updated_at = ? WHERE id = ?")
-        .bind(status)
-        .bind(Utc::now().to_rfc3339())
-        .bind(id)
-        .execute(pool)
         .await?;
     Ok(())
 }
 
-pub async fn set_honeypot_container(pool: &SqlitePool, id: i64, container_id: &str) -> Result<()> {
-    sqlx::query("UPDATE honeypots SET container_id = ?, updated_at = ? WHERE id = ?")
-        .bind(container_id)
-        .bind(Utc::now().to_rfc3339())
-        .bind(id)
-        .execute(pool)
+pub async fn set_honeypot_container(db: &Database, id: i64, container_id: &str) -> Result<()> {
+    coll(db, HONEYPOTS)
+        .update_one(
+            doc! { "_id": id },
+            doc! { "$set": { "container_id": container_id, "updated_at": ts(&Utc::now()) } },
+        )
         .await?;
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 pub async fn create_event(
-    pool: &SqlitePool,
+    db: &Database,
     pid: i64,
     uid: i64,
     comm: &str,
@@ -184,95 +284,98 @@ pub async fn create_event(
     syscall_type: i64,
     honeypot_id: Option<i64>,
 ) -> Result<EbpfEvent> {
-    let id = sqlx::query_scalar::<_, i64>(
-        "INSERT INTO events_ebpf (timestamp, pid, uid, comm, syscall, target, syscall_type, honeypot_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-    )
-    .bind(Utc::now().to_rfc3339())
-    .bind(pid)
-    .bind(uid)
-    .bind(comm)
-    .bind(syscall)
-    .bind(target)
-    .bind(syscall_type)
-    .bind(honeypot_id)
-    .fetch_one(pool)
-    .await?;
-    get_event(pool, id).await
+    let id = next_id(db, EVENTS).await?;
+    coll(db, EVENTS)
+        .insert_one(doc! {
+            "_id": id,
+            "timestamp": ts(&Utc::now()),
+            "pid": pid,
+            "uid": uid,
+            "comm": comm,
+            "syscall": syscall,
+            "target": target,
+            "syscall_type": syscall_type,
+            "honeypot_id": honeypot_id,
+        })
+        .await?;
+    get_event(db, id).await
 }
 
-pub async fn get_event(pool: &SqlitePool, id: i64) -> Result<EbpfEvent> {
-    sqlx::query_as::<_, EbpfEvent>("SELECT * FROM events_ebpf WHERE id = ?")
-        .bind(id)
-        .fetch_one(pool)
-        .await
-        .context("événement introuvable")
+pub async fn get_event(db: &Database, id: i64) -> Result<EbpfEvent> {
+    let d = coll(db, EVENTS)
+        .find_one(doc! { "_id": id })
+        .await?
+        .context("événement introuvable")?;
+    event(&d)
 }
 
-pub async fn recent_events(pool: &SqlitePool, limit: i64) -> Result<Vec<EbpfEvent>> {
-    Ok(sqlx::query_as::<_, EbpfEvent>(
-        "SELECT * FROM events_ebpf ORDER BY timestamp DESC, id DESC LIMIT ?",
+pub async fn recent_events(db: &Database, limit: i64) -> Result<Vec<EbpfEvent>> {
+    find_all(
+        db,
+        EVENTS,
+        doc! {},
+        doc! { "timestamp": -1, "_id": -1 },
+        Some(limit.clamp(1, 1000)),
     )
-    .bind(limit.clamp(1, 1000))
-    .fetch_all(pool)
-    .await?)
+    .await?
+    .iter()
+    .map(event)
+    .collect()
 }
 
 pub async fn create_artifact(
-    pool: &SqlitePool,
+    db: &Database,
     event_id: i64,
     artifact_type: &str,
     value: &str,
     confidence: f64,
 ) -> Result<Artifact> {
-    let id = sqlx::query_scalar::<_, i64>(
-        "INSERT INTO artifacts (event_id, artifact_type, value, confidence, extracted_at)
-         VALUES (?, ?, ?, ?, ?) RETURNING id",
+    let id = next_id(db, ARTIFACTS).await?;
+    coll(db, ARTIFACTS)
+        .insert_one(doc! {
+            "_id": id,
+            "event_id": event_id,
+            "artifact_type": artifact_type,
+            "value": value,
+            "confidence": confidence,
+            "extracted_at": ts(&Utc::now()),
+        })
+        .await?;
+    get_artifact(db, id).await
+}
+
+pub async fn get_artifact(db: &Database, id: i64) -> Result<Artifact> {
+    let d = coll(db, ARTIFACTS)
+        .find_one(doc! { "_id": id })
+        .await?
+        .context("artefact introuvable")?;
+    artifact(&d)
+}
+
+pub async fn artifacts(db: &Database, artifact_type: Option<&str>) -> Result<Vec<Artifact>> {
+    let filter = match artifact_type {
+        Some(t) => doc! { "artifact_type": t },
+        None => doc! {},
+    };
+    find_all(
+        db,
+        ARTIFACTS,
+        filter,
+        doc! { "extracted_at": -1, "_id": -1 },
+        None,
     )
-    .bind(event_id)
-    .bind(artifact_type)
-    .bind(value)
-    .bind(confidence)
-    .bind(Utc::now().to_rfc3339())
-    .fetch_one(pool)
-    .await?;
-    get_artifact(pool, id).await
+    .await?
+    .iter()
+    .map(artifact)
+    .collect()
 }
 
-pub async fn get_artifact(pool: &SqlitePool, id: i64) -> Result<Artifact> {
-    sqlx::query_as::<_, Artifact>("SELECT * FROM artifacts WHERE id = ?")
-        .bind(id)
-        .fetch_one(pool)
-        .await
-        .context("artefact introuvable")
-}
-
-pub async fn artifacts(pool: &SqlitePool, artifact_type: Option<&str>) -> Result<Vec<Artifact>> {
-    match artifact_type {
-        Some(t) => Ok(sqlx::query_as::<_, Artifact>(
-            "SELECT * FROM artifacts WHERE artifact_type = ? ORDER BY extracted_at DESC, id DESC",
-        )
-        .bind(t)
-        .fetch_all(pool)
-        .await?),
-        None => Ok(sqlx::query_as::<_, Artifact>(
-            "SELECT * FROM artifacts ORDER BY extracted_at DESC, id DESC",
-        )
-        .fetch_all(pool)
-        .await?),
-    }
-}
-
-pub async fn stats(pool: &SqlitePool) -> Result<(i64, i64, i64)> {
-    let honeypots: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM honeypots WHERE status = 'active'")
-            .fetch_one(pool)
-            .await?;
-    let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events_ebpf")
-        .fetch_one(pool)
+pub async fn stats(db: &Database) -> Result<(i64, i64, i64)> {
+    let honeypots = coll(db, HONEYPOTS)
+        .count_documents(doc! { "status": "active" })
         .await?;
-    let artifacts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artifacts")
-        .fetch_one(pool)
-        .await?;
-    Ok((honeypots, events, artifacts))
+    let events = coll(db, EVENTS).count_documents(doc! {}).await?;
+    let artifacts = coll(db, ARTIFACTS).count_documents(doc! {}).await?;
+    let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+    Ok((n(honeypots), n(events), n(artifacts)))
 }

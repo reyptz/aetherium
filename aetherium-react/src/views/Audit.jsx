@@ -79,26 +79,20 @@ export default function Audit({ token }) {
     setExporting(true)
     setError('')
     try {
-      let text
-      if (token === 'demo-token') {
-        const list = await api('/v1/socle/audit?limit=100', { token })
-        text = asArray(list).map((row) => JSON.stringify(row)).join('\n') + '\n'
-      } else {
-        const response = await fetch(`${API_BASE}/v1/socle/audit/export`, {
-          headers: { Authorization: `Bearer ${token}` },
-        })
-        if (!response.ok) {
-          let detail = response.statusText || `HTTP ${response.status}`
-          try {
-            const payload = await response.json()
-            detail = payload?.error?.message || payload?.message || detail
-          } catch {
-            // réponse non JSON
-          }
-          throw new Error(detail)
+      const response = await fetch(`${API_BASE}/v1/socle/audit/export`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      if (!response.ok) {
+        let detail = response.statusText || `HTTP ${response.status}`
+        try {
+          const payload = await response.json()
+          detail = payload?.error?.message || payload?.message || detail
+        } catch {
+          // réponse non JSON
         }
-        text = await response.text()
+        throw new Error(detail)
       }
+      const text = await response.text()
       const blob = new Blob([text], { type: 'application/x-ndjson' })
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
@@ -177,7 +171,7 @@ export default function Audit({ token }) {
 
       <Surface
         title="Journal de traçabilité"
-        subtitle="Chaîne d’audit infalsifiable des opérations Socle et Coolify"
+        subtitle="Chaîne d’audit infalsifiable des opérations Socle"
         flush
       >
         <ErrorBanner error={error} onRetry={() => load(true)} />

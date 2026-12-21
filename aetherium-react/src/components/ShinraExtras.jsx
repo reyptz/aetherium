@@ -306,7 +306,7 @@ export function ShinraRag({ token }) {
       <ConfirmDialog
         open={confirmClear}
         title="Purger tout l’index RAG ?"
-        description="Tous les vecteurs d’artefacts seront définitivement supprimés de SQLite."
+        description="Tous les vecteurs d’artefacts seront définitivement supprimés de la base."
         confirmLabel="Purger l’index"
         tone="danger"
         busy={busy}

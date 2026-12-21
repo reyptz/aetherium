@@ -11,11 +11,16 @@ export default function Login({ onLogin }) {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
+  const [attempt, setAttempt] = useState(0)
+
   useEffect(() => {
     let cancelled = false
     api('/auth/oidc/config')
       .then((data) => {
-        if (!cancelled) setConfig(data)
+        if (!cancelled) {
+          setConfig(data)
+          setConfigError('')
+        }
       })
       .catch((err) => {
         if (!cancelled) setConfigError(err.message)
@@ -23,7 +28,7 @@ export default function Login({ onLogin }) {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [attempt])
 
   async function submit(event) {
     event.preventDefault()
@@ -37,16 +42,6 @@ export default function Login({ onLogin }) {
       onLogin(saveSession({ token: data.access_token, user: data.user, expires_in: data.expires_in }))
     } catch (err) {
       setError(err.message)
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function enterDemo() {
-    setBusy(true)
-    try {
-      const user = await api('/auth/me', { token: 'demo-token' })
-      onLogin(saveSession({ token: 'demo-token', user, expires_in: 86400, demo: true }))
     } finally {
       setBusy(false)
     }
@@ -83,7 +78,7 @@ export default function Login({ onLogin }) {
           <div className="flex flex-wrap gap-1.5">
             {[
               { label: 'Socle GitOps', icon: 'socleops' },
-              { label: 'Coolify', icon: 'apps' },
+              { label: 'MongoDB', icon: 'backups' },
               { label: 'Shinra eBPF', icon: 'shinra' },
               { label: 'Observabilité', icon: 'observability' },
             ].map((badge) => (
@@ -125,25 +120,21 @@ export default function Login({ onLogin }) {
         ) : null}
 
         {configError ? (
-          <p className="text-[12.5px] text-ink-2">
-            API locale indisponible ({configError}). Explorez l’interface complète via le bac à sable interactif.
-          </p>
+          <div className="grid gap-3 text-[12.5px] text-ink-2">
+            <p>
+              Impossible de joindre aetherium-api ({configError}). Démarrez-la, par exemple avec{' '}
+              <code className="mono">make api-up</code> dans <code className="mono">aetherium-ops/</code>, puis réessayez.
+            </p>
+            <button type="button" className="btn btn-block" onClick={() => setAttempt((n) => n + 1)}>
+              Réessayer
+            </button>
+          </div>
         ) : null}
 
         {config && !config.oidc_enabled && !config.local_enabled ? (
           <p className="text-[12.5px] text-ink-2">Aucun mode d’authentification configuré côté API.</p>
         ) : null}
 
-        <div className="flex items-center gap-3 text-[12px] text-ink-3">
-          <span className="h-px flex-1 bg-hairline" />
-          ou
-          <span className="h-px flex-1 bg-hairline" />
-        </div>
-
-        <button type="button" className="btn btn-block" onClick={enterDemo} disabled={busy}>
-          <Icon name="rag" className="text-[12.5px] text-accent-ink" />
-          Explorer en mode démo
-        </button>
       </section>
     </main>
   )

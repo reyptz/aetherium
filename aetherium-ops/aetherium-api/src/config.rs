@@ -17,14 +17,12 @@ pub struct Config {
     pub socle: Option<SocleConfig>,
     /// Repli : socle externe relayé en proxy (SOCLE_URL + SOCLE_TOKEN).
     pub socle_remote: Option<UpstreamConfig>,
-    pub coolify: Option<UpstreamConfig>,
     pub sentry: Option<UpstreamConfig>,
     pub prometheus: Option<UpstreamConfig>,
     pub grafana: Option<UpstreamConfig>,
     pub alertmanager: Option<UpstreamConfig>,
-    pub coolify_database_url: Option<String>,
-    pub coolify_team_id: Option<i64>,
-    pub shinra_database_url: Option<String>,
+    /// Base MongoDB unique (socle et Shinra), en replica set.
+    pub mongodb_url: Option<String>,
     pub shinra_data_dir: Option<PathBuf>,
     pub web_dist: Option<PathBuf>,
     pub public_url: String,
@@ -49,7 +47,7 @@ pub struct UpstreamConfig {
     pub base_url: String,
     /// Jeton Bearer injecté côté serveur ; vide = amont sans authentification.
     pub token: String,
-    /// Préfixe API de l'amont ("api/v1" pour socle/Coolify, "api" pour shinra).
+    /// Préfixe API de l'amont ("api/v1" pour socle).
     pub api_prefix: String,
 }
 
@@ -58,6 +56,7 @@ pub struct UpstreamConfig {
 pub struct SocleConfig {
     /// Chemin du fichier de spécification YAML (`socle.yaml`).
     pub spec: PathBuf,
+    /// URL MongoDB (identique à `Config::mongodb_url`).
     pub database_url: String,
     /// Racine du dépôt pour les runners Ansible/kubectl.
     pub repo_root: PathBuf,
@@ -129,15 +128,14 @@ impl Config {
             .trim_end_matches('/')
             .to_string();
         let oidc = oidc_from_env(&public_url)?;
-        let coolify_database_url = std::env::var("AETHERIUM_COOLIFY_DATABASE_URL")
+        let mongodb_url = std::env::var("AETHERIUM_MONGODB_URL")
             .ok()
-            .or_else(|| std::env::var("COOLIFY_DATABASE_URL").ok())
-            .or_else(|| std::env::var("DATABASE_URL").ok())
-            .filter(|value| !value.trim().is_empty());
-        let coolify_team_id = std::env::var("AETHERIUM_COOLIFY_TEAM_ID")
-            .ok()
-            .or_else(|| std::env::var("COOLIFY_TEAM_ID").ok())
-            .and_then(|value| value.parse::<i64>().ok());
+            .filter(|v| !v.trim().is_empty());
+        if mongodb_url.is_none() {
+            tracing::warn!(
+                "AETHERIUM_MONGODB_URL n'est pas défini : socle et Shinra restent indisponibles"
+            );
+        }
 
         Ok(Self {
             bind,
@@ -148,21 +146,13 @@ impl Config {
             users,
             write_roles,
             cors_origins,
-            socle: socle_from_env(),
+            socle: mongodb_url.as_deref().and_then(socle_from_env),
             socle_remote: upstream_from_env(
                 "SOCLE",
                 "AETHERIUM_SOCLE_URL",
                 "SOCLE_URL",
                 "SOCLE_TOKEN",
                 "AETHERIUM_SOCLE_TOKEN",
-                "api/v1",
-            ),
-            coolify: upstream_from_env(
-                "COOLIFY",
-                "AETHERIUM_COOLIFY_URL",
-                "COOLIFY_URL",
-                "COOLIFY_TOKEN",
-                "AETHERIUM_COOLIFY_TOKEN",
                 "api/v1",
             ),
             sentry: sentry_from_env(),
@@ -187,12 +177,7 @@ impl Config {
                 "ALERTMANAGER_TOKEN",
                 "",
             ),
-            coolify_database_url,
-            coolify_team_id,
-            shinra_database_url: std::env::var("AETHERIUM_SHINRA_DATABASE_URL")
-                .ok()
-                .or_else(|| std::env::var("SHINRA_DATABASE_URL").ok())
-                .filter(|v| !v.trim().is_empty()),
+            mongodb_url,
             shinra_data_dir: std::env::var("AETHERIUM_SHINRA_DATA_DIR")
                 .ok()
                 .map(PathBuf::from),
@@ -254,7 +239,7 @@ fn upstream_from_env(
 
 /// Moteur socle embarqué : actif si `AETHERIUM_SOCLE_SPEC` pointe vers un
 /// fichier de spec existant (ou `socle.yaml` présent à la racine de travail).
-fn socle_from_env() -> Option<SocleConfig> {
+fn socle_from_env(mongodb_url: &str) -> Option<SocleConfig> {
     // `socle.yaml` vit à la racine du dépôt ; en dev local on cherche aussi
     // le dossier parent (aetherium-api/ est un sous-dossier du dépôt).
     let spec = match std::env::var("AETHERIUM_SOCLE_SPEC") {
@@ -273,7 +258,7 @@ fn socle_from_env() -> Option<SocleConfig> {
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     Some(SocleConfig {
         spec,
-        database_url: env_or("AETHERIUM_SOCLE_DATABASE_URL", "sqlite:socle.db?mode=rwc"),
+        database_url: mongodb_url.to_string(),
         repo_root,
         allowed_programs: std::env::var("AETHERIUM_SOCLE_PROGRAMS")
             .ok()

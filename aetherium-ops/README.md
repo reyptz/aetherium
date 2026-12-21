@@ -109,7 +109,7 @@ Documentation : [architecture](docs/socle/architecture.md) · [exploitation](doc
 aetherium-ops/
 ├── socle.yaml            # Spécification de la plateforme (source de vérité de socle)
 ├── aetherium-api/        # Backend unique : JWT/OIDC, console, socle + Shinra embarqués,
-│                         # relais Coolify/Sentry/observabilité, agent eBPF (crates/)
+│                         # relais Sentry/observabilité, agent eBPF (crates/)
 ├── gitops/
 │   ├── apps/erp/         # Kustomize : base + overlays dev / staging / prod / prod-canary
 │   ├── argocd/           # Applications et AppProject Argo CD
@@ -129,7 +129,7 @@ aetherium-ops/
 ### Point d'entrée unique Aetherium
 
 `aetherium-api` est la seule interface réseau publique de la plateforme. Il
-embarque socle et Shinra et relaie Coolify, Sentry, Prometheus, Grafana et
+embarque socle et Shinra (données dans MongoDB) et relaie Sentry, Prometheus, Grafana et
 Alertmanager ; GitOps, infrastructure et sécurité restent pilotés par socle.
 
 ```bash
@@ -206,7 +206,7 @@ Les playbooks suivants couvrent les topics RHCSA pour l'infrastructure on-premis
 | Capacité | Implémentation |
 |----------|----------------|
 | **Plan de contrôle** | `aetherium-api/crates/socle` + `socle.yaml` (CLI, API, moteur embarqué) |
-| **CI/CD** | `../.github/workflows/socle.yml` (fmt, clippy, tests SQLite/PostgreSQL, audit RustSec, image scannée par Trivy et signée cosign), `terraform-cloud.yml` |
+| **CI/CD** | `../.github/workflows/socle.yml` (fmt, clippy, tests sur MongoDB, audit RustSec, image scannée par Trivy et signée cosign), `terraform-cloud.yml` |
 | **GitOps** | `gitops/` |
 | **Blue-Green / Canary** | `gitops/apps/erp/overlays/prod-canary/` (piloté par socle) |
 | **Sauvegardes RPO/RTO** | `socle.yaml` (backups) + `infrastructure/ansible/playbooks/backup_*.yml` |

@@ -1,25 +1,31 @@
-//! Persistance portable SQLite / PostgreSQL (pilote `Any` de sqlx).
+//! Persistance MongoDB.
 //!
-//! * SQLite : instance unique (lab, PME), une seule connexion → écritures
-//!   sérialisées, aucun verrou applicatif nécessaire.
-//! * PostgreSQL : haute disponibilité (ETI) — plusieurs réplicas du serveur
-//!   partagent la base ; la réservation des opérations et le chaînage de
-//!   l'audit sont sérialisés côté base.
+//! MongoDB doit tourner en replica set (un seul nœud suffit) : chaque
+//! écriture d'état s'accompagne, dans la même transaction, de son événement
+//! d'audit. Il est impossible de modifier l'état sans laisser de trace, et
+//! plusieurs réplicas du serveur peuvent partager la même base.
 //!
-//! Chaque écriture d'état s'accompagne, dans la même transaction, de son
-//! événement d'audit : il est impossible de modifier l'état sans laisser de
-//! trace.
+//! Chaque collection stocke l'objet métier complet dans `data` et recopie à
+//! la racine les champs filtrés ou triés. Les horodatages de la racine sont
+//! des chaînes RFC 3339 de largeur fixe (`format_ts`) : leur ordre
+//! lexicographique est l'ordre chronologique.
 
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use mongodb::bson::{self, Bson, Document, doc};
+use mongodb::error::{
+    ErrorKind, TRANSIENT_TRANSACTION_ERROR, UNKNOWN_TRANSACTION_COMMIT_RESULT, WriteFailure,
+};
+use mongodb::options::{ClientOptions, IndexOptions, ReturnDocument};
+use mongodb::{Client, ClientSession, Collection, Database, IndexModel};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use socle_core::audit::{AuditDraft, AuditEvent, GENESIS_HASH};
 use socle_core::incident::Incident;
 use socle_core::operation::Operation;
 use socle_core::release::Release;
 use socle_core::{CoreError, format_ts, now_micros};
-use sqlx::any::{AnyPoolOptions, AnyRow};
-use sqlx::{Any, AnyPool, Row, Transaction};
 
 use crate::error::{Error, Result};
 use crate::model::{
@@ -27,101 +33,73 @@ use crate::model::{
 };
 
 const SCHEMA_VERSION: i64 = 1;
+const DEFAULT_DATABASE: &str = "aetherium";
+const DUPLICATE_KEY: i32 = 11000;
+const MAX_TX_ATTEMPTS: u32 = 40;
 
-const SCHEMA: &[&str] = &[
-    "CREATE TABLE IF NOT EXISTS socle_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS operations (
-        id TEXT PRIMARY KEY,
-        environment TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        subject TEXT NOT NULL,
-        status TEXT NOT NULL,
-        release_id TEXT,
-        requested_by TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        lease_owner TEXT,
-        lease_until BIGINT,
-        version BIGINT NOT NULL,
-        data TEXT NOT NULL)",
-    "CREATE INDEX IF NOT EXISTS operations_status_idx ON operations (status, created_at)",
-    "CREATE INDEX IF NOT EXISTS operations_subject_idx ON operations (environment, subject, kind, created_at)",
-    "CREATE TABLE IF NOT EXISTS operation_logs (
-        operation_id TEXT NOT NULL,
-        seq BIGINT NOT NULL,
-        ts TEXT NOT NULL,
-        level TEXT NOT NULL,
-        step TEXT NOT NULL,
-        message TEXT NOT NULL,
-        PRIMARY KEY (operation_id, seq))",
-    "CREATE TABLE IF NOT EXISTS releases (
-        id TEXT PRIMARY KEY,
-        service TEXT NOT NULL,
-        digest TEXT NOT NULL,
-        version TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        data TEXT NOT NULL,
-        UNIQUE (service, digest))",
-    "CREATE INDEX IF NOT EXISTS releases_service_idx ON releases (service, created_at)",
-    "CREATE TABLE IF NOT EXISTS deployments (
-        environment TEXT NOT NULL,
-        service TEXT NOT NULL,
-        release_id TEXT NOT NULL,
-        operation_id TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        data TEXT NOT NULL,
-        PRIMARY KEY (environment, service))",
-    "CREATE TABLE IF NOT EXISTS incidents (
-        id TEXT PRIMARY KEY,
-        status TEXT NOT NULL,
-        severity TEXT NOT NULL,
-        environment TEXT,
-        fingerprint TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        version BIGINT NOT NULL,
-        data TEXT NOT NULL)",
-    "CREATE INDEX IF NOT EXISTS incidents_status_idx ON incidents (status, created_at)",
-    "CREATE INDEX IF NOT EXISTS incidents_fingerprint_idx ON incidents (fingerprint)",
-    "CREATE TABLE IF NOT EXISTS maintenance_windows (
-        id TEXT PRIMARY KEY,
-        environment TEXT NOT NULL,
-        starts_at TEXT NOT NULL,
-        ends_at TEXT NOT NULL,
-        status TEXT NOT NULL,
-        version BIGINT NOT NULL,
-        data TEXT NOT NULL)",
-    "CREATE INDEX IF NOT EXISTS maintenance_env_idx ON maintenance_windows (environment, status)",
-    "CREATE TABLE IF NOT EXISTS audit_events (
-        seq BIGINT PRIMARY KEY,
-        ts TEXT NOT NULL,
-        actor TEXT NOT NULL,
-        action TEXT NOT NULL,
-        resource TEXT NOT NULL,
-        outcome TEXT NOT NULL,
-        details TEXT NOT NULL,
-        prev_hash TEXT NOT NULL,
-        hash TEXT NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS locks (
-        scope TEXT PRIMARY KEY,
-        holder TEXT NOT NULL,
-        operation_id TEXT,
-        acquired_at TEXT NOT NULL,
-        expires_at BIGINT NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS api_tokens (
-        id TEXT PRIMARY KEY,
-        token_hash TEXT NOT NULL UNIQUE,
-        subject TEXT NOT NULL,
-        revoked BIGINT NOT NULL,
-        created_at TEXT NOT NULL,
-        last_used_at TEXT,
-        data TEXT NOT NULL)",
-];
+const OPERATIONS: &str = "socle_operations";
+const LOGS: &str = "socle_operation_logs";
+const RELEASES: &str = "socle_releases";
+const DEPLOYMENTS: &str = "socle_deployments";
+const INCIDENTS: &str = "socle_incidents";
+const MAINTENANCE: &str = "socle_maintenance_windows";
+const AUDIT: &str = "socle_audit_events";
+const LOCKS: &str = "socle_locks";
+const TOKENS: &str = "socle_api_tokens";
+const META: &str = "socle_meta";
+
+/// Exécute le bloc dans une transaction, rejouée sur erreur passagère
+/// (conflit d'écriture entre réplicas, élection…). Le bloc reçoit la session
+/// sous le nom donné et doit pouvoir être rejoué.
+macro_rules! in_transaction {
+    ($store:expr, $s:ident => $body:block) => {{
+        let mut session = $store.client.start_session().await?;
+        let mut attempt = 0_u32;
+        'retry: loop {
+            attempt += 1;
+            session.start_transaction().await?;
+            let outcome: Result<_> = {
+                let $s: &mut ClientSession = &mut session;
+                async { $body }.await
+            };
+            let value = match outcome {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = session.abort_transaction().await;
+                    if is_transient(&e) && attempt < MAX_TX_ATTEMPTS {
+                        backoff(attempt).await;
+                        continue 'retry;
+                    }
+                    break 'retry Err(e);
+                }
+            };
+            loop {
+                match session.commit_transaction().await {
+                    Ok(()) => break 'retry Ok(value),
+                    Err(e)
+                        if e.contains_label(UNKNOWN_TRANSACTION_COMMIT_RESULT)
+                            && attempt < MAX_TX_ATTEMPTS =>
+                    {
+                        attempt += 1;
+                    }
+                    Err(e)
+                        if e.contains_label(TRANSIENT_TRANSACTION_ERROR)
+                            && attempt < MAX_TX_ATTEMPTS =>
+                    {
+                        backoff(attempt).await;
+                        continue 'retry;
+                    }
+                    Err(e) => break 'retry Err(Error::from(e)),
+                }
+            }
+        }
+    }};
+}
 
 #[derive(Clone)]
 pub struct Store {
-    pool: AnyPool,
-    postgres: bool,
+    client: Client,
+    db: Database,
 }
 
 fn parse_ts(s: &str) -> Result<DateTime<Utc>> {
@@ -130,83 +108,223 @@ fn parse_ts(s: &str) -> Result<DateTime<Utc>> {
         .map_err(|e| Error::internal(format!("horodatage invalide en base ({s}) : {e}")))
 }
 
-fn is_unique_violation(e: &sqlx::Error) -> bool {
-    matches!(e, sqlx::Error::Database(db) if db.is_unique_violation())
-}
-
-fn decode<T: serde::de::DeserializeOwned>(row: &AnyRow) -> Result<T> {
-    let data: String = row.try_get("data")?;
-    Ok(serde_json::from_str(&data)?)
-}
-
-fn decode_operation(row: &AnyRow) -> Result<Versioned<Operation>> {
-    let mut op: Operation = decode(row)?;
-    // Le statut de référence est la colonne (mise à jour atomique lors de la
-    // réservation par un worker).
-    let status: String = row.try_get("status")?;
-    if let Some(s) = socle_core::operation::OpStatus::parse(&status) {
-        op.status = s;
+fn is_duplicate_key(e: &mongodb::error::Error) -> bool {
+    match e.kind.as_ref() {
+        ErrorKind::Write(WriteFailure::WriteError(w)) => w.code == DUPLICATE_KEY,
+        ErrorKind::InsertMany(m) => m
+            .write_errors
+            .as_ref()
+            .is_some_and(|errs| errs.iter().any(|w| w.code == DUPLICATE_KEY)),
+        ErrorKind::Command(c) => c.code == DUPLICATE_KEY,
+        _ => false,
     }
+}
+
+/// Erreur passagère : la transaction peut être rejouée telle quelle.
+fn is_transient(e: &Error) -> bool {
+    matches!(e, Error::Db(db) if db.contains_label(TRANSIENT_TRANSACTION_ERROR))
+}
+
+/// Attente avant de rejouer une transaction : exponentielle (plafonnée à
+/// ~100 ms) avec gigue, pour désynchroniser les écrivains en conflit.
+async fn backoff(attempt: u32) {
+    let ceiling_us = 1_000_u64 << attempt.min(7);
+    let jitter = u64::from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos(),
+    );
+    tokio::time::sleep(Duration::from_micros(jitter % ceiling_us)).await;
+}
+
+/// Objet métier → sous-document BSON.
+fn to_data<T: Serialize>(value: &T) -> Result<Document> {
+    bson::to_document(value).map_err(|e| Error::internal(format!("sérialisation BSON : {e}")))
+}
+
+fn decode<T: DeserializeOwned>(doc: &Document) -> Result<T> {
+    let data = doc
+        .get_document("data")
+        .map_err(|e| Error::internal(format!("document sans données : {e}")))?;
+    bson::from_document(data.clone())
+        .map_err(|e| Error::internal(format!("désérialisation BSON : {e}")))
+}
+
+fn get_str(doc: &Document, key: &str) -> Result<String> {
+    doc.get_str(key)
+        .map(str::to_string)
+        .map_err(|e| Error::internal(format!("champ {key} : {e}")))
+}
+
+fn get_opt_str(doc: &Document, key: &str) -> Option<String> {
+    doc.get_str(key).ok().map(str::to_string)
+}
+
+fn get_i64(doc: &Document, key: &str) -> Result<i64> {
+    match doc.get(key) {
+        Some(Bson::Int64(v)) => Ok(*v),
+        Some(Bson::Int32(v)) => Ok(i64::from(*v)),
+        other => Err(Error::internal(format!(
+            "champ {key} : entier attendu, {other:?}"
+        ))),
+    }
+}
+
+fn versioned<T: DeserializeOwned>(doc: &Document) -> Result<Versioned<T>> {
     Ok(Versioned {
-        value: op,
-        version: row.try_get("version")?,
+        value: decode(doc)?,
+        version: get_i64(doc, "version")?,
     })
 }
 
+fn decode_operation(doc: &Document) -> Result<Versioned<Operation>> {
+    let mut v: Versioned<Operation> = versioned(doc)?;
+    // Le statut de référence est celui de la racine (mis à jour atomiquement
+    // lors de la réservation par un worker).
+    if let Some(s) = socle_core::operation::OpStatus::parse(&get_str(doc, "status")?) {
+        v.value.status = s;
+    }
+    Ok(v)
+}
+
+/// Filtre `{champ: valeur}` ajouté seulement si la valeur est fournie.
+fn opt_eq(filter: &mut Document, key: &str, value: Option<&str>) {
+    if let Some(v) = value {
+        filter.insert(key, v);
+    }
+}
+
+fn limit_of(limit: i64, max: i64) -> i64 {
+    limit.clamp(1, max)
+}
+
 impl Store {
-    /// Ouvre la base (`sqlite://chemin?mode=rwc`, `sqlite::memory:`,
-    /// `postgres://…`) et applique le schéma.
+    /// Se connecte à `mongodb://…` ou `mongodb+srv://…`. La base est celle
+    /// du chemin de l'URL, sinon `aetherium`.
     pub async fn connect(url: &str) -> Result<Self> {
-        sqlx::any::install_default_drivers();
-        let postgres = url.starts_with("postgres://") || url.starts_with("postgresql://");
-        let sqlite = url.starts_with("sqlite:");
-        if !postgres && !sqlite {
+        Self::connect_database(url, None).await
+    }
+
+    /// Comme [`Store::connect`], avec un nom de base explicite (tests).
+    pub async fn connect_database(url: &str, database: Option<&str>) -> Result<Self> {
+        if !url.starts_with("mongodb://") && !url.starts_with("mongodb+srv://") {
             return Err(Error::internal(
-                "URL de base non prise en charge (sqlite:… ou postgres://…)",
+                "URL de base non prise en charge (mongodb://… ou mongodb+srv://…)",
             ));
         }
-        let opts = if sqlite {
-            AnyPoolOptions::new()
-                .max_connections(1)
-                .min_connections(1)
-                .idle_timeout(None)
-                .max_lifetime(None)
-        } else {
-            AnyPoolOptions::new()
-                .max_connections(16)
-                .acquire_timeout(Duration::from_secs(10))
-        };
-        let pool = opts.connect(url).await?;
-        let store = Self { pool, postgres };
-        if sqlite {
-            sqlx::query("PRAGMA busy_timeout = 5000")
-                .execute(&store.pool)
-                .await?;
-        }
+        let mut options = ClientOptions::parse(url).await?;
+        options
+            .app_name
+            .get_or_insert_with(|| "aetherium-socle".into());
+        options
+            .server_selection_timeout
+            .get_or_insert(Duration::from_secs(10));
+        let name = database
+            .map(str::to_string)
+            .or_else(|| options.default_database.clone())
+            .unwrap_or_else(|| DEFAULT_DATABASE.into());
+        let client = Client::with_options(options)?;
+        let db = client.database(&name);
+        let store = Self { client, db };
+        store.require_replica_set().await?;
         store.migrate().await?;
         Ok(store)
     }
 
-    pub fn is_postgres(&self) -> bool {
-        self.postgres
+    /// Les transactions exigent un replica set (ou un cluster shardé).
+    async fn require_replica_set(&self) -> Result<()> {
+        let hello = self.db.run_command(doc! { "hello": 1 }).await?;
+        let replicated = hello.get_str("setName").is_ok() || hello.get_str("msg") == Ok("isdbgrid");
+        if replicated {
+            Ok(())
+        } else {
+            Err(Error::internal(
+                "MongoDB doit tourner en replica set (un seul nœud suffit, ex. `mongod --replSet rs0` \
+                 puis `rs.initiate()`) : les transactions garantissent que chaque changement d'état est audité",
+            ))
+        }
+    }
+
+    fn coll(&self, name: &str) -> Collection<Document> {
+        self.db.collection(name)
+    }
+
+    async fn index(&self, coll: &str, keys: Document, unique: bool) -> Result<()> {
+        let model = IndexModel::builder()
+            .keys(keys)
+            .options(IndexOptions::builder().unique(unique).build())
+            .build();
+        self.coll(coll).create_index(model).await?;
+        Ok(())
     }
 
     async fn migrate(&self) -> Result<()> {
-        for stmt in SCHEMA {
-            sqlx::query(stmt).execute(&self.pool).await?;
+        // Les transactions ne créent pas de collections de façon fiable sur
+        // les anciennes versions : on les crée explicitement.
+        let existing = self.db.list_collection_names().await?;
+        for name in [
+            OPERATIONS,
+            LOGS,
+            RELEASES,
+            DEPLOYMENTS,
+            INCIDENTS,
+            MAINTENANCE,
+            AUDIT,
+            LOCKS,
+            TOKENS,
+            META,
+        ] {
+            if !existing.iter().any(|n| n == name) {
+                match self.db.create_collection(name).await {
+                    Ok(()) => {}
+                    // Créée entre-temps par un autre réplica.
+                    Err(e) if matches!(e.kind.as_ref(), ErrorKind::Command(c) if c.code == 48) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
         }
-        sqlx::query(
-            "INSERT INTO socle_meta (key, value) VALUES ('schema_version', $1)
-             ON CONFLICT (key) DO UPDATE SET value = $1",
+        self.index(
+            OPERATIONS,
+            doc! { "status": 1, "created_at": 1, "_id": 1 },
+            false,
         )
-        .bind(SCHEMA_VERSION.to_string())
-        .execute(&self.pool)
         .await?;
+        self.index(
+            OPERATIONS,
+            doc! { "environment": 1, "subject": 1, "kind": 1, "created_at": -1 },
+            false,
+        )
+        .await?;
+        self.index(LOGS, doc! { "operation_id": 1, "seq": 1 }, true)
+            .await?;
+        self.index(RELEASES, doc! { "service": 1, "digest": 1 }, true)
+            .await?;
+        self.index(RELEASES, doc! { "service": 1, "created_at": -1 }, false)
+            .await?;
+        self.index(DEPLOYMENTS, doc! { "environment": 1, "service": 1 }, true)
+            .await?;
+        self.index(INCIDENTS, doc! { "status": 1, "created_at": -1 }, false)
+            .await?;
+        self.index(INCIDENTS, doc! { "fingerprint": 1 }, false)
+            .await?;
+        self.index(MAINTENANCE, doc! { "environment": 1, "status": 1 }, false)
+            .await?;
+        self.index(LOCKS, doc! { "holder": 1 }, false).await?;
+        self.index(LOCKS, doc! { "operation_id": 1 }, false).await?;
+        self.index(TOKENS, doc! { "token_hash": 1 }, true).await?;
+        self.coll(META)
+            .update_one(
+                doc! { "_id": "schema_version" },
+                doc! { "$set": { "value": SCHEMA_VERSION } },
+            )
+            .upsert(true)
+            .await?;
         Ok(())
     }
 
     pub async fn ping(&self) -> Result<()> {
-        sqlx::query("SELECT 1 AS ok").fetch_one(&self.pool).await?;
+        self.db.run_command(doc! { "ping": 1 }).await?;
         Ok(())
     }
 
@@ -216,90 +334,99 @@ impl Store {
 
     async fn append_audit_tx(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        s: &mut ClientSession,
         draft: AuditDraft,
     ) -> Result<AuditEvent> {
-        if self.postgres {
-            // Sérialise le chaînage entre réplicas (verrou de transaction).
-            sqlx::query("SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(7469656)) AS l")
-                .fetch_one(&mut **tx)
-                .await?;
-        }
-        let head = sqlx::query("SELECT seq, hash FROM audit_events ORDER BY seq DESC LIMIT 1")
-            .fetch_optional(&mut **tx)
+        let head = self
+            .coll(AUDIT)
+            .find_one(doc! {})
+            .sort(doc! { "_id": -1 })
+            .session(&mut *s)
             .await?;
         let (seq, prev) = match head {
-            Some(row) => (
-                row.try_get::<i64, _>("seq")? + 1,
-                row.try_get::<String, _>("hash")?,
-            ),
+            Some(d) => (get_i64(&d, "_id")? + 1, get_str(&d, "hash")?),
             None => (1, GENESIS_HASH.to_string()),
         };
         let event = draft.seal(seq, now_micros(), &prev);
-        sqlx::query(
-            "INSERT INTO audit_events (seq, ts, actor, action, resource, outcome, details, prev_hash, hash)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-        )
-        .bind(event.seq)
-        .bind(format_ts(&event.ts))
-        .bind(event.actor.clone())
-        .bind(event.action.clone())
-        .bind(event.resource.clone())
-        .bind(event.outcome.clone())
-        .bind(serde_json::to_string(&event.details)?)
-        .bind(event.prev_hash.clone())
-        .bind(event.hash.clone())
-        .execute(&mut **tx)
-        .await?;
+        // `_id` = numéro de séquence : deux écrivains concurrents ne peuvent
+        // pas sceller le même maillon (conflit → transaction rejouée).
+        // `details` reste en JSON texte : l'empreinte porte sur ces octets.
+        self.coll(AUDIT)
+            .insert_one(doc! {
+                "_id": event.seq,
+                "ts": format_ts(&event.ts),
+                "actor": &event.actor,
+                "action": &event.action,
+                "resource": &event.resource,
+                "outcome": &event.outcome,
+                "details": serde_json::to_string(&event.details)?,
+                "prev_hash": &event.prev_hash,
+                "hash": &event.hash,
+            })
+            .session(&mut *s)
+            .await?;
         Ok(event)
     }
 
     pub async fn append_audit(&self, draft: AuditDraft) -> Result<AuditEvent> {
-        let mut tx = self.pool.begin().await?;
-        let ev = self.append_audit_tx(&mut tx, draft).await?;
-        tx.commit().await?;
-        Ok(ev)
+        in_transaction!(self, s => { self.append_audit_tx(s, draft.clone()).await })
     }
 
-    fn audit_from_row(row: &AnyRow) -> Result<AuditEvent> {
-        let ts: String = row.try_get("ts")?;
-        let details: String = row.try_get("details")?;
+    fn audit_from_doc(d: &Document) -> Result<AuditEvent> {
         Ok(AuditEvent {
-            seq: row.try_get("seq")?,
-            ts: parse_ts(&ts)?,
-            actor: row.try_get("actor")?,
-            action: row.try_get("action")?,
-            resource: row.try_get("resource")?,
-            outcome: row.try_get("outcome")?,
-            details: serde_json::from_str(&details)?,
-            prev_hash: row.try_get("prev_hash")?,
-            hash: row.try_get("hash")?,
+            seq: get_i64(d, "_id")?,
+            ts: parse_ts(&get_str(d, "ts")?)?,
+            actor: get_str(d, "actor")?,
+            action: get_str(d, "action")?,
+            resource: get_str(d, "resource")?,
+            outcome: get_str(d, "outcome")?,
+            details: serde_json::from_str(&get_str(d, "details")?)?,
+            prev_hash: get_str(d, "prev_hash")?,
+            hash: get_str(d, "hash")?,
         })
+    }
+
+    async fn find_all(
+        &self,
+        coll: &str,
+        filter: Document,
+        sort: Document,
+        limit: Option<i64>,
+    ) -> Result<Vec<Document>> {
+        let coll = self.coll(coll);
+        let mut find = coll.find(filter).sort(sort);
+        if let Some(l) = limit {
+            find = find.limit(l);
+        }
+        let mut cursor = find.await?;
+        let mut out = Vec::new();
+        while cursor.advance().await? {
+            out.push(cursor.deserialize_current()?);
+        }
+        Ok(out)
     }
 
     /// Événements de séquence strictement supérieure à `after`, ordre croissant.
     pub async fn audit_after(&self, after: i64, limit: i64) -> Result<Vec<AuditEvent>> {
-        let rows = sqlx::query(
-            "SELECT seq, ts, actor, action, resource, outcome, details, prev_hash, hash
-             FROM audit_events WHERE seq > $1 ORDER BY seq ASC LIMIT $2",
+        self.find_all(
+            AUDIT,
+            doc! { "_id": { "$gt": after } },
+            doc! { "_id": 1 },
+            Some(limit),
         )
-        .bind(after)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter().map(Self::audit_from_row).collect()
+        .await?
+        .iter()
+        .map(Self::audit_from_doc)
+        .collect()
     }
 
     /// Derniers événements, du plus récent au plus ancien.
     pub async fn audit_latest(&self, limit: i64) -> Result<Vec<AuditEvent>> {
-        let rows = sqlx::query(
-            "SELECT seq, ts, actor, action, resource, outcome, details, prev_hash, hash
-             FROM audit_events ORDER BY seq DESC LIMIT $1",
-        )
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter().map(Self::audit_from_row).collect()
+        self.find_all(AUDIT, doc! {}, doc! { "_id": -1 }, Some(limit))
+            .await?
+            .iter()
+            .map(Self::audit_from_doc)
+            .collect()
     }
 
     // -----------------------------------------------------------------------
@@ -307,35 +434,38 @@ impl Store {
     // -----------------------------------------------------------------------
 
     pub async fn insert_operation(&self, op: &Operation, audit: AuditDraft) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "INSERT INTO operations (id, environment, kind, subject, status, release_id, requested_by,
-                                     created_at, updated_at, lease_owner, lease_until, version, data)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, NULL, 1, $10)",
-        )
-        .bind(op.id.clone())
-        .bind(op.environment().to_string())
-        .bind(op.kind().as_str())
-        .bind(op.request.action.subject().to_string())
-        .bind(op.status.as_str())
-        .bind(op.resolved.release_id.clone())
-        .bind(op.requested_by.clone())
-        .bind(format_ts(&op.created_at))
-        .bind(format_ts(&op.updated_at))
-        .bind(serde_json::to_string(op)?)
-        .execute(&mut *tx)
-        .await?;
-        self.append_audit_tx(&mut tx, audit).await?;
-        tx.commit().await?;
-        Ok(())
+        let record = doc! {
+            "_id": &op.id,
+            "environment": op.environment(),
+            "kind": op.kind().as_str(),
+            "subject": op.request.action.subject(),
+            "status": op.status.as_str(),
+            "release_id": op.resolved.release_id.clone(),
+            "requested_by": &op.requested_by,
+            "created_at": format_ts(&op.created_at),
+            "updated_at": format_ts(&op.updated_at),
+            "lease_owner": Bson::Null,
+            "lease_until": Bson::Null,
+            "version": 1_i64,
+            "data": to_data(op)?,
+        };
+        in_transaction!(self, s => {
+            self.coll(OPERATIONS)
+                .insert_one(record.clone())
+                .session(&mut *s)
+                .await?;
+            self.append_audit_tx(s, audit.clone()).await?;
+            Ok(())
+        })
     }
 
     pub async fn get_operation(&self, id: &str) -> Result<Option<Versioned<Operation>>> {
-        let row = sqlx::query("SELECT status, version, data FROM operations WHERE id = $1")
-            .bind(id.to_string())
-            .fetch_optional(&self.pool)
-            .await?;
-        row.as_ref().map(decode_operation).transpose()
+        self.coll(OPERATIONS)
+            .find_one(doc! { "_id": id })
+            .await?
+            .as_ref()
+            .map(decode_operation)
+            .transpose()
     }
 
     /// Met à jour une opération (verrouillage optimiste), avec ses événements
@@ -348,71 +478,75 @@ impl Store {
         audits: Vec<AuditDraft>,
         deployment: Option<&Deployment>,
     ) -> Result<i64> {
-        let mut tx = self.pool.begin().await?;
-        let terminal = op.status.is_terminal();
-        let res = sqlx::query(
-            "UPDATE operations
-             SET status = $1, release_id = $2, updated_at = $3, data = $4, version = version + 1,
-                 lease_owner = CASE WHEN $5 = 1 THEN NULL ELSE lease_owner END,
-                 lease_until = CASE WHEN $5 = 1 THEN NULL ELSE lease_until END
-             WHERE id = $6 AND version = $7",
-        )
-        .bind(op.status.as_str())
-        .bind(op.resolved.release_id.clone())
-        .bind(format_ts(&op.updated_at))
-        .bind(serde_json::to_string(op)?)
-        .bind(i64::from(terminal))
-        .bind(op.id.clone())
-        .bind(expected_version)
-        .execute(&mut *tx)
-        .await?;
-        if res.rows_affected() != 1 {
-            return Err(Error::Stale(format!("opération {}", op.id)));
+        let mut set = doc! {
+            "status": op.status.as_str(),
+            "release_id": op.resolved.release_id.clone(),
+            "updated_at": format_ts(&op.updated_at),
+            "data": to_data(op)?,
+        };
+        if op.status.is_terminal() {
+            set.insert("lease_owner", Bson::Null);
+            set.insert("lease_until", Bson::Null);
         }
-        if let Some(d) = deployment {
-            sqlx::query(
-                "INSERT INTO deployments (environment, service, release_id, operation_id, updated_at, data)
-                 VALUES ($1, $2, $3, $4, $5, $6)
-                 ON CONFLICT (environment, service) DO UPDATE
-                 SET release_id = $3, operation_id = $4, updated_at = $5, data = $6",
-            )
-            .bind(d.environment.clone())
-            .bind(d.service.clone())
-            .bind(d.release_id.clone())
-            .bind(d.operation_id.clone())
-            .bind(format_ts(&d.deployed_at))
-            .bind(serde_json::to_string(d)?)
-            .execute(&mut *tx)
-            .await?;
-        }
-        for a in audits {
-            self.append_audit_tx(&mut tx, a).await?;
-        }
-        tx.commit().await?;
+        let update = doc! { "$set": set, "$inc": { "version": 1_i64 } };
+        let deployment = deployment
+            .map(|d| {
+                Ok::<_, Error>(doc! {
+                    "environment": &d.environment,
+                    "service": &d.service,
+                    "release_id": &d.release_id,
+                    "operation_id": &d.operation_id,
+                    "updated_at": format_ts(&d.deployed_at),
+                    "data": to_data(d)?,
+                })
+            })
+            .transpose()?;
+        in_transaction!(self, s => {
+            let res = self
+                .coll(OPERATIONS)
+                .update_one(
+                    doc! { "_id": &op.id, "version": expected_version },
+                    update.clone(),
+                )
+                .session(&mut *s)
+                .await?;
+            if res.matched_count != 1 {
+                return Err(Error::Stale(format!("opération {}", op.id)));
+            }
+            if let Some(d) = &deployment {
+                self.coll(DEPLOYMENTS)
+                    .update_one(
+                        doc! { "environment": d.get("environment"), "service": d.get("service") },
+                        doc! { "$set": d.clone() },
+                    )
+                    .upsert(true)
+                    .session(&mut *s)
+                    .await?;
+            }
+            for a in &audits {
+                self.append_audit_tx(s, a.clone()).await?;
+            }
+            Ok(())
+        })?;
         Ok(expected_version + 1)
     }
 
     pub async fn list_operations(&self, f: &OperationFilter) -> Result<Vec<Operation>> {
-        let limit = f.limit.unwrap_or(50).clamp(1, 500);
-        // Filtres optionnels exprimés en SQL portable : ($n IS NULL OR col = $n).
-        let rows = sqlx::query(
-            "SELECT status, version, data FROM operations
-             WHERE ($1 IS NULL OR environment = $1)
-               AND ($2 IS NULL OR status = $2)
-               AND ($3 IS NULL OR kind = $3)
-               AND ($4 IS NULL OR subject = $4)
-             ORDER BY created_at DESC, id DESC LIMIT $5",
+        let mut filter = doc! {};
+        opt_eq(&mut filter, "environment", f.environment.as_deref());
+        opt_eq(&mut filter, "status", f.status.as_deref());
+        opt_eq(&mut filter, "kind", f.kind.as_deref());
+        opt_eq(&mut filter, "subject", f.subject.as_deref());
+        self.find_all(
+            OPERATIONS,
+            filter,
+            doc! { "created_at": -1, "_id": -1 },
+            Some(f.limit.unwrap_or(50).clamp(1, 500)),
         )
-        .bind(f.environment.clone())
-        .bind(f.status.clone())
-        .bind(f.kind.clone())
-        .bind(f.subject.clone())
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter()
-            .map(|r| decode_operation(r).map(|v| v.value))
-            .collect()
+        .await?
+        .iter()
+        .map(|d| decode_operation(d).map(|v| v.value))
+        .collect()
     }
 
     /// Réserve la plus ancienne opération prête (ou `only`), pour `worker`.
@@ -423,66 +557,62 @@ impl Store {
         now_ms: i64,
         only: Option<&str>,
     ) -> Result<Option<String>> {
-        let skip_locked = if self.postgres {
-            " FOR UPDATE SKIP LOCKED"
-        } else {
-            ""
+        let mut filter = doc! {
+            "status": "queued",
+            "$or": [ { "lease_until": Bson::Null }, { "lease_until": { "$lt": now_ms } } ],
         };
-        let sql = format!(
-            "UPDATE operations
-             SET status = 'running', lease_owner = $1, lease_until = $2, version = version + 1
-             WHERE id = (SELECT id FROM operations
-                         WHERE status = 'queued' AND (lease_until IS NULL OR lease_until < $3)
-                           AND ($4 IS NULL OR id = $4)
-                         ORDER BY created_at, id LIMIT 1{skip_locked})
-               AND status = 'queued'
-             RETURNING id"
-        );
-        let row = sqlx::query(&sql)
-            .bind(worker.to_string())
-            .bind(lease_until_ms)
-            .bind(now_ms)
-            .bind(only.map(str::to_string))
-            .fetch_optional(&self.pool)
+        opt_eq(&mut filter, "_id", only);
+        let claimed = self
+            .coll(OPERATIONS)
+            .find_one_and_update(
+                filter,
+                doc! {
+                    "$set": { "status": "running", "lease_owner": worker, "lease_until": lease_until_ms },
+                    "$inc": { "version": 1_i64 },
+                },
+            )
+            .sort(doc! { "created_at": 1, "_id": 1 })
+            .return_document(ReturnDocument::After)
             .await?;
-        Ok(row.map(|r| r.try_get::<String, _>("id")).transpose()?)
+        claimed.map(|d| get_str(&d, "_id")).transpose()
     }
 
     /// Remet une opération réservée dans la file (verrou occupé), avec délai.
     pub async fn requeue_operation(&self, id: &str, not_before_ms: i64) -> Result<()> {
-        sqlx::query(
-            "UPDATE operations SET status = 'queued', lease_owner = NULL, lease_until = $1, version = version + 1
-             WHERE id = $2 AND status = 'running'",
-        )
-        .bind(not_before_ms)
-        .bind(id.to_string())
-        .execute(&self.pool)
-        .await?;
+        self.coll(OPERATIONS)
+            .update_one(
+                doc! { "_id": id, "status": "running" },
+                doc! {
+                    "$set": { "status": "queued", "lease_owner": Bson::Null, "lease_until": not_before_ms },
+                    "$inc": { "version": 1_i64 },
+                },
+            )
+            .await?;
         Ok(())
     }
 
     pub async fn renew_lease(&self, id: &str, worker: &str, until_ms: i64) -> Result<bool> {
-        let res = sqlx::query(
-            "UPDATE operations SET lease_until = $1 WHERE id = $2 AND lease_owner = $3 AND status = 'running'",
-        )
-        .bind(until_ms)
-        .bind(id.to_string())
-        .bind(worker.to_string())
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() == 1)
+        let res = self
+            .coll(OPERATIONS)
+            .update_one(
+                doc! { "_id": id, "lease_owner": worker, "status": "running" },
+                doc! { "$set": { "lease_until": until_ms } },
+            )
+            .await?;
+        Ok(res.matched_count == 1)
     }
 
     pub async fn expired_leases(&self, now_ms: i64) -> Result<Vec<String>> {
-        let rows = sqlx::query(
-            "SELECT id FROM operations WHERE status = 'running' AND lease_until IS NOT NULL AND lease_until < $1",
+        self.find_all(
+            OPERATIONS,
+            doc! { "status": "running", "lease_until": { "$ne": Bson::Null, "$lt": now_ms } },
+            doc! { "_id": 1 },
+            None,
         )
-        .bind(now_ms)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter()
-            .map(|r| Ok(r.try_get::<String, _>("id")?))
-            .collect()
+        .await?
+        .iter()
+        .map(|d| get_str(d, "_id"))
+        .collect()
     }
 
     /// La release a-t-elle été déployée avec succès dans cet environnement ?
@@ -492,17 +622,17 @@ impl Store {
         service: &str,
         release_id: &str,
     ) -> Result<bool> {
-        let row = sqlx::query(
-            "SELECT COUNT(*) AS n FROM operations
-             WHERE environment = $1 AND subject = $2 AND release_id = $3
-               AND kind IN ('deploy', 'rollback') AND status = 'succeeded'",
-        )
-        .bind(env.to_string())
-        .bind(service.to_string())
-        .bind(release_id.to_string())
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(row.try_get::<i64, _>("n")? > 0)
+        let n = self
+            .coll(OPERATIONS)
+            .count_documents(doc! {
+                "environment": env,
+                "subject": service,
+                "release_id": release_id,
+                "kind": { "$in": ["deploy", "rollback"] },
+                "status": "succeeded",
+            })
+            .await?;
+        Ok(n > 0)
     }
 
     /// Opérations terminées d'un type donné pour un sujet, plus récentes d'abord.
@@ -513,62 +643,62 @@ impl Store {
         subject: &str,
         limit: i64,
     ) -> Result<Vec<Operation>> {
-        let kinds_list = kinds
-            .iter()
-            .map(|k| format!("'{}'", k.replace('\'', "")))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT status, version, data FROM operations
-             WHERE ($1 IS NULL OR environment = $1) AND subject = $2 AND kind IN ({kinds_list})
-               AND status IN ('succeeded', 'failed', 'rolled_back')
-             ORDER BY created_at DESC, id DESC LIMIT $3"
-        );
-        let rows = sqlx::query(&sql)
-            .bind(env.map(str::to_string))
-            .bind(subject.to_string())
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?;
-        rows.iter()
-            .map(|r| decode_operation(r).map(|v| v.value))
-            .collect()
+        let mut filter = doc! {
+            "subject": subject,
+            "kind": { "$in": kinds },
+            "status": { "$in": ["succeeded", "failed", "rolled_back"] },
+        };
+        opt_eq(&mut filter, "environment", env);
+        self.find_all(
+            OPERATIONS,
+            filter,
+            doc! { "created_at": -1, "_id": -1 },
+            Some(limit),
+        )
+        .await?
+        .iter()
+        .map(|d| decode_operation(d).map(|v| v.value))
+        .collect()
     }
 
     /// Une opération de ce type est-elle déjà en attente ou en cours ?
     pub async fn has_active(&self, env: &str, kind: &str, subject: &str) -> Result<bool> {
-        let row = sqlx::query(
-            "SELECT COUNT(*) AS n FROM operations
-             WHERE environment = $1 AND kind = $2 AND subject = $3
-               AND status IN ('awaiting_approval', 'queued', 'running')",
-        )
-        .bind(env.to_string())
-        .bind(kind.to_string())
-        .bind(subject.to_string())
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(row.try_get::<i64, _>("n")? > 0)
+        let n = self
+            .coll(OPERATIONS)
+            .count_documents(doc! {
+                "environment": env,
+                "kind": kind,
+                "subject": subject,
+                "status": { "$in": ["awaiting_approval", "queued", "running"] },
+            })
+            .await?;
+        Ok(n > 0)
     }
 
     pub async fn count_operations_by_status(&self) -> Result<Vec<(String, i64)>> {
-        let rows = sqlx::query("SELECT status, COUNT(*) AS n FROM operations GROUP BY status")
-            .fetch_all(&self.pool)
+        let mut cursor = self
+            .coll(OPERATIONS)
+            .aggregate([doc! { "$group": { "_id": "$status", "n": { "$sum": 1_i64 } } }])
             .await?;
-        rows.iter()
-            .map(|r| Ok((r.try_get::<String, _>("status")?, r.try_get::<i64, _>("n")?)))
-            .collect()
+        let mut out = Vec::new();
+        while cursor.advance().await? {
+            let d: Document = cursor.deserialize_current()?;
+            out.push((get_str(&d, "_id")?, get_i64(&d, "n")?));
+        }
+        Ok(out)
     }
 
     pub async fn operations_since(&self, since: &DateTime<Utc>) -> Result<Vec<Operation>> {
-        let rows = sqlx::query(
-            "SELECT status, version, data FROM operations WHERE created_at >= $1 ORDER BY created_at ASC, id ASC",
+        self.find_all(
+            OPERATIONS,
+            doc! { "created_at": { "$gte": format_ts(since) } },
+            doc! { "created_at": 1, "_id": 1 },
+            None,
         )
-        .bind(format_ts(since))
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter()
-            .map(|r| decode_operation(r).map(|v| v.value))
-            .collect()
+        .await?
+        .iter()
+        .map(|d| decode_operation(d).map(|v| v.value))
+        .collect()
     }
 
     // -----------------------------------------------------------------------
@@ -579,31 +709,33 @@ impl Store {
         if lines.is_empty() {
             return Ok(());
         }
-        let mut tx = self.pool.begin().await?;
-        for l in lines {
-            sqlx::query(
-                "INSERT INTO operation_logs (operation_id, seq, ts, level, step, message)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
-            )
-            .bind(operation_id.to_string())
-            .bind(l.seq)
-            .bind(format_ts(&l.ts))
-            .bind(l.level.clone())
-            .bind(l.step.clone())
-            .bind(l.message.clone())
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
+        let docs: Vec<Document> = lines
+            .iter()
+            .map(|l| {
+                doc! {
+                    "operation_id": operation_id,
+                    "seq": l.seq,
+                    "ts": format_ts(&l.ts),
+                    "level": &l.level,
+                    "step": &l.step,
+                    "message": &l.message,
+                }
+            })
+            .collect();
+        self.coll(LOGS).insert_many(docs).await?;
         Ok(())
     }
 
     pub async fn last_log_seq(&self, operation_id: &str) -> Result<i64> {
-        let row = sqlx::query("SELECT MAX(seq) AS s FROM operation_logs WHERE operation_id = $1")
-            .bind(operation_id.to_string())
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(row.try_get::<Option<i64>, _>("s")?.unwrap_or(0))
+        match self
+            .coll(LOGS)
+            .find_one(doc! { "operation_id": operation_id })
+            .sort(doc! { "seq": -1 })
+            .await?
+        {
+            Some(d) => get_i64(&d, "seq"),
+            None => Ok(0),
+        }
     }
 
     pub async fn logs(
@@ -612,27 +744,24 @@ impl Store {
         after_seq: i64,
         limit: i64,
     ) -> Result<Vec<LogLine>> {
-        let rows = sqlx::query(
-            "SELECT seq, ts, level, step, message FROM operation_logs
-             WHERE operation_id = $1 AND seq > $2 ORDER BY seq ASC LIMIT $3",
+        self.find_all(
+            LOGS,
+            doc! { "operation_id": operation_id, "seq": { "$gt": after_seq } },
+            doc! { "seq": 1 },
+            Some(limit_of(limit, 5_000)),
         )
-        .bind(operation_id.to_string())
-        .bind(after_seq)
-        .bind(limit.clamp(1, 5_000))
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter()
-            .map(|r| {
-                let ts: String = r.try_get("ts")?;
-                Ok(LogLine {
-                    seq: r.try_get("seq")?,
-                    ts: parse_ts(&ts)?,
-                    level: r.try_get("level")?,
-                    step: r.try_get("step")?,
-                    message: r.try_get("message")?,
-                })
+        .await?
+        .iter()
+        .map(|d| {
+            Ok(LogLine {
+                seq: get_i64(d, "seq")?,
+                ts: parse_ts(&get_str(d, "ts")?)?,
+                level: get_str(d, "level")?,
+                step: get_str(d, "step")?,
+                message: get_str(d, "message")?,
             })
-            .collect()
+        })
+        .collect()
     }
 
     // -----------------------------------------------------------------------
@@ -640,82 +769,94 @@ impl Store {
     // -----------------------------------------------------------------------
 
     pub async fn insert_release(&self, r: &Release, audit: AuditDraft) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        let res = sqlx::query(
-            "INSERT INTO releases (id, service, digest, version, created_at, data) VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(r.id.clone())
-        .bind(r.service.clone())
-        .bind(r.digest.clone())
-        .bind(r.version.clone())
-        .bind(format_ts(&r.created_at))
-        .bind(serde_json::to_string(r)?)
-        .execute(&mut *tx)
-        .await;
-        if let Err(e) = res {
-            return Err(if is_unique_violation(&e) {
-                CoreError::Conflict(format!(
-                    "le digest {} est déjà enregistré pour {}",
-                    r.digest, r.service
-                ))
-                .into()
-            } else {
-                e.into()
-            });
-        }
-        self.append_audit_tx(&mut tx, audit).await?;
-        tx.commit().await?;
-        Ok(())
+        let record = doc! {
+            "_id": &r.id,
+            "service": &r.service,
+            "digest": &r.digest,
+            "version": &r.version,
+            "created_at": format_ts(&r.created_at),
+            "data": to_data(r)?,
+        };
+        in_transaction!(self, s => {
+            if let Err(e) = self
+                .coll(RELEASES)
+                .insert_one(record.clone())
+                .session(&mut *s)
+                .await
+            {
+                return Err(if is_duplicate_key(&e) {
+                    CoreError::Conflict(format!(
+                        "le digest {} est déjà enregistré pour {}",
+                        r.digest, r.service
+                    ))
+                    .into()
+                } else {
+                    e.into()
+                });
+            }
+            self.append_audit_tx(s, audit.clone()).await?;
+            Ok(())
+        })
     }
 
     pub async fn get_release(&self, id: &str) -> Result<Option<Release>> {
-        let row = sqlx::query("SELECT data FROM releases WHERE id = $1")
-            .bind(id.to_string())
-            .fetch_optional(&self.pool)
-            .await?;
-        row.as_ref().map(decode).transpose()
+        self.coll(RELEASES)
+            .find_one(doc! { "_id": id })
+            .await?
+            .as_ref()
+            .map(decode)
+            .transpose()
     }
 
     /// Recherche par identifiant, digest ou version (la plus récente).
     pub async fn find_release(&self, service: &str, reference: &str) -> Result<Option<Release>> {
-        let row = sqlx::query(
-            "SELECT data FROM releases
-             WHERE service = $1 AND (id = $2 OR digest = $2 OR version = $2)
-             ORDER BY created_at DESC, id DESC LIMIT 1",
-        )
-        .bind(service.to_string())
-        .bind(reference.to_string())
-        .fetch_optional(&self.pool)
-        .await?;
-        row.as_ref().map(decode).transpose()
+        self.coll(RELEASES)
+            .find_one(doc! {
+                "service": service,
+                "$or": [ { "_id": reference }, { "digest": reference }, { "version": reference } ],
+            })
+            .sort(doc! { "created_at": -1, "_id": -1 })
+            .await?
+            .as_ref()
+            .map(decode)
+            .transpose()
     }
 
     pub async fn list_releases(&self, service: Option<&str>, limit: i64) -> Result<Vec<Release>> {
-        let rows = sqlx::query(
-            "SELECT data FROM releases WHERE ($1 IS NULL OR service = $1) ORDER BY created_at DESC, id DESC LIMIT $2",
+        let mut filter = doc! {};
+        opt_eq(&mut filter, "service", service);
+        self.find_all(
+            RELEASES,
+            filter,
+            doc! { "created_at": -1, "_id": -1 },
+            Some(limit_of(limit, 500)),
         )
-        .bind(service.map(str::to_string))
-        .bind(limit.clamp(1, 500))
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter().map(decode).collect()
+        .await?
+        .iter()
+        .map(decode)
+        .collect()
     }
 
     pub async fn get_deployment(&self, env: &str, service: &str) -> Result<Option<Deployment>> {
-        let row =
-            sqlx::query("SELECT data FROM deployments WHERE environment = $1 AND service = $2")
-                .bind(env.to_string())
-                .bind(service.to_string())
-                .fetch_optional(&self.pool)
-                .await?;
-        row.as_ref().map(decode).transpose()
+        self.coll(DEPLOYMENTS)
+            .find_one(doc! { "environment": env, "service": service })
+            .await?
+            .as_ref()
+            .map(decode)
+            .transpose()
     }
 
     pub async fn list_deployments(&self) -> Result<Vec<Deployment>> {
-        let rows = sqlx::query("SELECT data FROM deployments ORDER BY environment, service")
-            .fetch_all(&self.pool)
-            .await?;
-        rows.iter().map(decode).collect()
+        self.find_all(
+            DEPLOYMENTS,
+            doc! {},
+            doc! { "environment": 1, "service": 1 },
+            None,
+        )
+        .await?
+        .iter()
+        .map(decode)
+        .collect()
     }
 
     // -----------------------------------------------------------------------
@@ -723,38 +864,34 @@ impl Store {
     // -----------------------------------------------------------------------
 
     pub async fn insert_incident(&self, i: &Incident, audit: AuditDraft) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "INSERT INTO incidents (id, status, severity, environment, fingerprint, created_at, updated_at, version, data)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8)",
-        )
-        .bind(i.id.clone())
-        .bind(i.status.as_str())
-        .bind(i.severity.as_str())
-        .bind(i.environment.clone())
-        .bind(i.fingerprint.clone())
-        .bind(format_ts(&i.created_at))
-        .bind(format_ts(&i.updated_at))
-        .bind(serde_json::to_string(i)?)
-        .execute(&mut *tx)
-        .await?;
-        self.append_audit_tx(&mut tx, audit).await?;
-        tx.commit().await?;
-        Ok(())
+        let record = doc! {
+            "_id": &i.id,
+            "status": i.status.as_str(),
+            "severity": i.severity.as_str(),
+            "environment": i.environment.clone(),
+            "fingerprint": i.fingerprint.clone(),
+            "created_at": format_ts(&i.created_at),
+            "updated_at": format_ts(&i.updated_at),
+            "version": 1_i64,
+            "data": to_data(i)?,
+        };
+        in_transaction!(self, s => {
+            self.coll(INCIDENTS)
+                .insert_one(record.clone())
+                .session(&mut *s)
+                .await?;
+            self.append_audit_tx(s, audit.clone()).await?;
+            Ok(())
+        })
     }
 
     pub async fn get_incident(&self, id: &str) -> Result<Option<Versioned<Incident>>> {
-        let row = sqlx::query("SELECT version, data FROM incidents WHERE id = $1")
-            .bind(id.to_string())
-            .fetch_optional(&self.pool)
-            .await?;
-        row.map(|r| {
-            Ok(Versioned {
-                value: decode(&r)?,
-                version: r.try_get("version")?,
-            })
-        })
-        .transpose()
+        self.coll(INCIDENTS)
+            .find_one(doc! { "_id": id })
+            .await?
+            .as_ref()
+            .map(versioned)
+            .transpose()
     }
 
     pub async fn update_incident(
@@ -763,69 +900,75 @@ impl Store {
         expected_version: i64,
         audit: AuditDraft,
     ) -> Result<i64> {
-        let mut tx = self.pool.begin().await?;
-        let res = sqlx::query(
-            "UPDATE incidents SET status = $1, severity = $2, updated_at = $3, data = $4, version = version + 1
-             WHERE id = $5 AND version = $6",
-        )
-        .bind(i.status.as_str())
-        .bind(i.severity.as_str())
-        .bind(format_ts(&i.updated_at))
-        .bind(serde_json::to_string(i)?)
-        .bind(i.id.clone())
-        .bind(expected_version)
-        .execute(&mut *tx)
-        .await?;
-        if res.rows_affected() != 1 {
-            return Err(Error::Stale(format!("incident {}", i.id)));
-        }
-        self.append_audit_tx(&mut tx, audit).await?;
-        tx.commit().await?;
+        let update = doc! {
+            "$set": {
+                "status": i.status.as_str(),
+                "severity": i.severity.as_str(),
+                "updated_at": format_ts(&i.updated_at),
+                "data": to_data(i)?,
+            },
+            "$inc": { "version": 1_i64 },
+        };
+        in_transaction!(self, s => {
+            let res = self
+                .coll(INCIDENTS)
+                .update_one(doc! { "_id": &i.id, "version": expected_version }, update.clone())
+                .session(&mut *s)
+                .await?;
+            if res.matched_count != 1 {
+                return Err(Error::Stale(format!("incident {}", i.id)));
+            }
+            self.append_audit_tx(s, audit.clone()).await?;
+            Ok(())
+        })?;
         Ok(expected_version + 1)
     }
 
     pub async fn list_incidents(&self, active_only: bool, limit: i64) -> Result<Vec<Incident>> {
-        let rows = sqlx::query(
-            "SELECT data FROM incidents
-             WHERE ($1 = 0 OR status IN ('open', 'acknowledged', 'mitigated'))
-             ORDER BY created_at DESC, id DESC LIMIT $2",
+        let filter = if active_only {
+            doc! { "status": { "$in": ["open", "acknowledged", "mitigated"] } }
+        } else {
+            doc! {}
+        };
+        self.find_all(
+            INCIDENTS,
+            filter,
+            doc! { "created_at": -1, "_id": -1 },
+            Some(limit_of(limit, 500)),
         )
-        .bind(i64::from(active_only))
-        .bind(limit.clamp(1, 500))
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter().map(decode).collect()
+        .await?
+        .iter()
+        .map(decode)
+        .collect()
     }
 
     pub async fn incidents_since(&self, since: &DateTime<Utc>) -> Result<Vec<Incident>> {
-        let rows = sqlx::query(
-            "SELECT data FROM incidents WHERE created_at >= $1 ORDER BY created_at ASC, id ASC",
+        self.find_all(
+            INCIDENTS,
+            doc! { "created_at": { "$gte": format_ts(since) } },
+            doc! { "created_at": 1, "_id": 1 },
+            None,
         )
-        .bind(format_ts(since))
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter().map(decode).collect()
+        .await?
+        .iter()
+        .map(decode)
+        .collect()
     }
 
     pub async fn find_active_incident(
         &self,
         fingerprint: &str,
     ) -> Result<Option<Versioned<Incident>>> {
-        let row = sqlx::query(
-            "SELECT version, data FROM incidents
-             WHERE fingerprint = $1 AND status IN ('open', 'acknowledged', 'mitigated')
-             ORDER BY created_at DESC, id DESC LIMIT 1",
-        )
-        .bind(fingerprint.to_string())
-        .fetch_optional(&self.pool)
-        .await?;
-        row.map(|r| {
-            Ok(Versioned {
-                value: decode(&r)?,
-                version: r.try_get("version")?,
+        self.coll(INCIDENTS)
+            .find_one(doc! {
+                "fingerprint": fingerprint,
+                "status": { "$in": ["open", "acknowledged", "mitigated"] },
             })
-        })
-        .transpose()
+            .sort(doc! { "created_at": -1, "_id": -1 })
+            .await?
+            .as_ref()
+            .map(versioned)
+            .transpose()
     }
 
     // -----------------------------------------------------------------------
@@ -833,36 +976,32 @@ impl Store {
     // -----------------------------------------------------------------------
 
     pub async fn insert_maintenance(&self, m: &MaintenanceWindow, audit: AuditDraft) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "INSERT INTO maintenance_windows (id, environment, starts_at, ends_at, status, version, data)
-             VALUES ($1, $2, $3, $4, $5, 1, $6)",
-        )
-        .bind(m.id.clone())
-        .bind(m.environment.clone())
-        .bind(format_ts(&m.starts_at))
-        .bind(format_ts(&m.ends_at))
-        .bind(m.status.as_str())
-        .bind(serde_json::to_string(m)?)
-        .execute(&mut *tx)
-        .await?;
-        self.append_audit_tx(&mut tx, audit).await?;
-        tx.commit().await?;
-        Ok(())
+        let record = doc! {
+            "_id": &m.id,
+            "environment": &m.environment,
+            "starts_at": format_ts(&m.starts_at),
+            "ends_at": format_ts(&m.ends_at),
+            "status": m.status.as_str(),
+            "version": 1_i64,
+            "data": to_data(m)?,
+        };
+        in_transaction!(self, s => {
+            self.coll(MAINTENANCE)
+                .insert_one(record.clone())
+                .session(&mut *s)
+                .await?;
+            self.append_audit_tx(s, audit.clone()).await?;
+            Ok(())
+        })
     }
 
     pub async fn get_maintenance(&self, id: &str) -> Result<Option<Versioned<MaintenanceWindow>>> {
-        let row = sqlx::query("SELECT version, data FROM maintenance_windows WHERE id = $1")
-            .bind(id.to_string())
-            .fetch_optional(&self.pool)
-            .await?;
-        row.map(|r| {
-            Ok(Versioned {
-                value: decode(&r)?,
-                version: r.try_get("version")?,
-            })
-        })
-        .transpose()
+        self.coll(MAINTENANCE)
+            .find_one(doc! { "_id": id })
+            .await?
+            .as_ref()
+            .map(versioned)
+            .transpose()
     }
 
     pub async fn update_maintenance(
@@ -871,24 +1010,26 @@ impl Store {
         expected_version: i64,
         audit: AuditDraft,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        let res = sqlx::query(
-            "UPDATE maintenance_windows SET status = $1, ends_at = $2, data = $3, version = version + 1
-             WHERE id = $4 AND version = $5",
-        )
-        .bind(m.status.as_str())
-        .bind(format_ts(&m.ends_at))
-        .bind(serde_json::to_string(m)?)
-        .bind(m.id.clone())
-        .bind(expected_version)
-        .execute(&mut *tx)
-        .await?;
-        if res.rows_affected() != 1 {
-            return Err(Error::Stale(format!("maintenance {}", m.id)));
-        }
-        self.append_audit_tx(&mut tx, audit).await?;
-        tx.commit().await?;
-        Ok(())
+        let update = doc! {
+            "$set": {
+                "status": m.status.as_str(),
+                "ends_at": format_ts(&m.ends_at),
+                "data": to_data(m)?,
+            },
+            "$inc": { "version": 1_i64 },
+        };
+        in_transaction!(self, s => {
+            let res = self
+                .coll(MAINTENANCE)
+                .update_one(doc! { "_id": &m.id, "version": expected_version }, update.clone())
+                .session(&mut *s)
+                .await?;
+            if res.matched_count != 1 {
+                return Err(Error::Stale(format!("maintenance {}", m.id)));
+            }
+            self.append_audit_tx(s, audit.clone()).await?;
+            Ok(())
+        })
     }
 
     pub async fn list_maintenance(
@@ -896,15 +1037,21 @@ impl Store {
         active_only: bool,
         limit: i64,
     ) -> Result<Vec<MaintenanceWindow>> {
-        let rows = sqlx::query(
-            "SELECT data FROM maintenance_windows WHERE ($1 = 0 OR status = 'active')
-             ORDER BY starts_at DESC LIMIT $2",
+        let filter = if active_only {
+            doc! { "status": "active" }
+        } else {
+            doc! {}
+        };
+        self.find_all(
+            MAINTENANCE,
+            filter,
+            doc! { "starts_at": -1 },
+            Some(limit_of(limit, 500)),
         )
-        .bind(i64::from(active_only))
-        .bind(limit.clamp(1, 500))
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter().map(decode).collect()
+        .await?
+        .iter()
+        .map(decode)
+        .collect()
     }
 
     pub async fn active_maintenance(
@@ -913,28 +1060,31 @@ impl Store {
         now: &DateTime<Utc>,
     ) -> Result<Option<MaintenanceWindow>> {
         let now = format_ts(now);
-        let row = sqlx::query(
-            "SELECT data FROM maintenance_windows
-             WHERE environment = $1 AND status = 'active' AND starts_at <= $2 AND ends_at > $2
-             ORDER BY starts_at DESC LIMIT 1",
-        )
-        .bind(env.to_string())
-        .bind(now)
-        .fetch_optional(&self.pool)
-        .await?;
-        row.as_ref().map(decode).transpose()
+        self.coll(MAINTENANCE)
+            .find_one(doc! {
+                "environment": env,
+                "status": "active",
+                "starts_at": { "$lte": &now },
+                "ends_at": { "$gt": &now },
+            })
+            .sort(doc! { "starts_at": -1 })
+            .await?
+            .as_ref()
+            .map(decode)
+            .transpose()
     }
 
     pub async fn expired_maintenance(&self, now: &DateTime<Utc>) -> Result<Vec<String>> {
-        let rows =
-            sqlx::query("SELECT id FROM maintenance_windows WHERE status = $1 AND ends_at <= $2")
-                .bind(MaintenanceStatus::Active.as_str())
-                .bind(format_ts(now))
-                .fetch_all(&self.pool)
-                .await?;
-        rows.iter()
-            .map(|r| Ok(r.try_get::<String, _>("id")?))
-            .collect()
+        self.find_all(
+            MAINTENANCE,
+            doc! { "status": MaintenanceStatus::Active.as_str(), "ends_at": { "$lte": format_ts(now) } },
+            doc! { "_id": 1 },
+            None,
+        )
+        .await?
+        .iter()
+        .map(|d| get_str(d, "_id"))
+        .collect()
     }
 
     // -----------------------------------------------------------------------
@@ -952,27 +1102,29 @@ impl Store {
     ) -> Result<bool> {
         let mut acquired: Vec<&String> = Vec::new();
         for scope in scopes {
-            sqlx::query("DELETE FROM locks WHERE scope = $1 AND expires_at < $2")
-                .bind(scope.clone())
-                .bind(now_ms)
-                .execute(&self.pool)
+            self.coll(LOCKS)
+                .delete_one(doc! { "_id": scope, "expires_at": { "$lt": now_ms } })
                 .await?;
-            sqlx::query(
-                "INSERT INTO locks (scope, holder, operation_id, acquired_at, expires_at)
-                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (scope) DO NOTHING",
-            )
-            .bind(scope.clone())
-            .bind(holder.to_string())
-            .bind(operation_id.to_string())
-            .bind(format_ts(&now_micros()))
-            .bind(now_ms + ttl_ms)
-            .execute(&self.pool)
-            .await?;
-            let row = sqlx::query("SELECT holder FROM locks WHERE scope = $1")
-                .bind(scope.clone())
-                .fetch_optional(&self.pool)
-                .await?;
-            let owner: Option<String> = row.map(|r| r.try_get("holder")).transpose()?;
+            let inserted = self
+                .coll(LOCKS)
+                .insert_one(doc! {
+                    "_id": scope,
+                    "holder": holder,
+                    "operation_id": operation_id,
+                    "acquired_at": format_ts(&now_micros()),
+                    "expires_at": now_ms + ttl_ms,
+                })
+                .await;
+            match inserted {
+                Ok(_) => {}
+                Err(e) if is_duplicate_key(&e) => {}
+                Err(e) => return Err(e.into()),
+            }
+            let owner = self
+                .coll(LOCKS)
+                .find_one(doc! { "_id": scope })
+                .await?
+                .and_then(|d| get_opt_str(&d, "holder"));
             if owner.as_deref() == Some(holder) {
                 acquired.push(scope);
             } else {
@@ -986,53 +1138,47 @@ impl Store {
     }
 
     pub async fn renew_locks(&self, holder: &str, until_ms: i64) -> Result<()> {
-        sqlx::query("UPDATE locks SET expires_at = $1 WHERE holder = $2")
-            .bind(until_ms)
-            .bind(holder.to_string())
-            .execute(&self.pool)
+        self.coll(LOCKS)
+            .update_many(
+                doc! { "holder": holder },
+                doc! { "$set": { "expires_at": until_ms } },
+            )
             .await?;
         Ok(())
     }
 
     async fn release_lock(&self, scope: &str, holder: &str) -> Result<()> {
-        sqlx::query("DELETE FROM locks WHERE scope = $1 AND holder = $2")
-            .bind(scope.to_string())
-            .bind(holder.to_string())
-            .execute(&self.pool)
+        self.coll(LOCKS)
+            .delete_one(doc! { "_id": scope, "holder": holder })
             .await?;
         Ok(())
     }
 
     pub async fn release_locks(&self, holder: &str) -> Result<()> {
-        sqlx::query("DELETE FROM locks WHERE holder = $1")
-            .bind(holder.to_string())
-            .execute(&self.pool)
+        self.coll(LOCKS)
+            .delete_many(doc! { "holder": holder })
             .await?;
         Ok(())
     }
 
     pub async fn release_locks_for_operation(&self, operation_id: &str) -> Result<()> {
-        sqlx::query("DELETE FROM locks WHERE operation_id = $1")
-            .bind(operation_id.to_string())
-            .execute(&self.pool)
+        self.coll(LOCKS)
+            .delete_many(doc! { "operation_id": operation_id })
             .await?;
         Ok(())
     }
 
     pub async fn list_locks(&self) -> Result<Vec<serde_json::Value>> {
-        let rows = sqlx::query(
-            "SELECT scope, holder, operation_id, acquired_at, expires_at FROM locks ORDER BY scope",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter()
-            .map(|r| {
+        self.find_all(LOCKS, doc! {}, doc! { "_id": 1 }, None)
+            .await?
+            .iter()
+            .map(|d| {
                 Ok(serde_json::json!({
-                    "scope": r.try_get::<String, _>("scope")?,
-                    "holder": r.try_get::<String, _>("holder")?,
-                    "operation_id": r.try_get::<Option<String>, _>("operation_id")?,
-                    "acquired_at": r.try_get::<String, _>("acquired_at")?,
-                    "expires_at_ms": r.try_get::<i64, _>("expires_at")?,
+                    "scope": get_str(d, "_id")?,
+                    "holder": get_str(d, "holder")?,
+                    "operation_id": get_opt_str(d, "operation_id"),
+                    "acquired_at": get_str(d, "acquired_at")?,
+                    "expires_at_ms": get_i64(d, "expires_at")?,
                 }))
             })
             .collect()
@@ -1048,28 +1194,29 @@ impl Store {
         token_hash: &str,
         audit: AuditDraft,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "INSERT INTO api_tokens (id, token_hash, subject, revoked, created_at, last_used_at, data)
-             VALUES ($1, $2, $3, 0, $4, NULL, $5)",
-        )
-        .bind(t.id.clone())
-        .bind(token_hash.to_string())
-        .bind(t.subject.clone())
-        .bind(format_ts(&t.created_at))
-        .bind(serde_json::to_string(t)?)
-        .execute(&mut *tx)
-        .await?;
-        self.append_audit_tx(&mut tx, audit).await?;
-        tx.commit().await?;
-        Ok(())
+        let record = doc! {
+            "_id": &t.id,
+            "token_hash": token_hash,
+            "subject": &t.subject,
+            "revoked": false,
+            "created_at": format_ts(&t.created_at),
+            "last_used_at": Bson::Null,
+            "data": to_data(t)?,
+        };
+        in_transaction!(self, s => {
+            self.coll(TOKENS)
+                .insert_one(record.clone())
+                .session(&mut *s)
+                .await?;
+            self.append_audit_tx(s, audit.clone()).await?;
+            Ok(())
+        })
     }
 
-    fn token_from_row(r: &AnyRow) -> Result<ApiToken> {
-        let mut t: ApiToken = decode(r)?;
-        t.revoked = r.try_get::<i64, _>("revoked")? != 0;
-        t.last_used_at = r
-            .try_get::<Option<String>, _>("last_used_at")?
+    fn token_from_doc(d: &Document) -> Result<ApiToken> {
+        let mut t: ApiToken = decode(d)?;
+        t.revoked = d.get_bool("revoked").unwrap_or(false);
+        t.last_used_at = get_opt_str(d, "last_used_at")
             .as_deref()
             .map(parse_ts)
             .transpose()?;
@@ -1077,42 +1224,47 @@ impl Store {
     }
 
     pub async fn find_token(&self, token_hash: &str) -> Result<Option<ApiToken>> {
-        let row =
-            sqlx::query("SELECT revoked, last_used_at, data FROM api_tokens WHERE token_hash = $1")
-                .bind(token_hash.to_string())
-                .fetch_optional(&self.pool)
-                .await?;
-        row.as_ref().map(Self::token_from_row).transpose()
+        self.coll(TOKENS)
+            .find_one(doc! { "token_hash": token_hash })
+            .await?
+            .as_ref()
+            .map(Self::token_from_doc)
+            .transpose()
     }
 
     pub async fn touch_token(&self, id: &str, now: &DateTime<Utc>) -> Result<()> {
-        sqlx::query("UPDATE api_tokens SET last_used_at = $1 WHERE id = $2")
-            .bind(format_ts(now))
-            .bind(id.to_string())
-            .execute(&self.pool)
+        self.coll(TOKENS)
+            .update_one(
+                doc! { "_id": id },
+                doc! { "$set": { "last_used_at": format_ts(now) } },
+            )
             .await?;
         Ok(())
     }
 
     pub async fn list_tokens(&self) -> Result<Vec<ApiToken>> {
-        let rows = sqlx::query(
-            "SELECT revoked, last_used_at, data FROM api_tokens ORDER BY created_at DESC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter().map(Self::token_from_row).collect()
+        self.find_all(TOKENS, doc! {}, doc! { "created_at": -1 }, None)
+            .await?
+            .iter()
+            .map(Self::token_from_doc)
+            .collect()
     }
 
     pub async fn revoke_token(&self, id: &str, audit: AuditDraft) -> Result<bool> {
-        let mut tx = self.pool.begin().await?;
-        let res = sqlx::query("UPDATE api_tokens SET revoked = 1 WHERE id = $1 AND revoked = 0")
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await?;
-        if res.rows_affected() == 1 {
-            self.append_audit_tx(&mut tx, audit).await?;
-        }
-        tx.commit().await?;
-        Ok(res.rows_affected() == 1)
+        in_transaction!(self, s => {
+            let res = self
+                .coll(TOKENS)
+                .update_one(
+                    doc! { "_id": id, "revoked": false },
+                    doc! { "$set": { "revoked": true } },
+                )
+                .session(&mut *s)
+                .await?;
+            let revoked = res.matched_count == 1;
+            if revoked {
+                self.append_audit_tx(s, audit.clone()).await?;
+            }
+            Ok(revoked)
+        })
     }
 }

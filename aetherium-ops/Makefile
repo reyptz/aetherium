@@ -21,7 +21,7 @@ api-bootstrap: ## Crée un jeton PAT socle (alertmanager) dans le conteneur api
 	@set -a; . ./.env; set +a; \
 		docker compose exec api socle token create --bootstrap --local \
 			--name alertmanager --subject alertmanager --teams sre --ttl 365d --json \
-			--spec /repo/socle.yaml --database 'sqlite:/data/socle/socle.db?mode=rwc' --repo-root /repo
+			--spec /repo/socle.yaml --database 'mongodb://mongodb:27017/aetherium?replicaSet=rs0' --repo-root /repo
 	@echo "Copiez le 'secret' affiché dans observability/secrets/socle-token puis 'make api-up'."
 
 api-up: ## Démarre tous les services derrière l'unique point d'entrée aetherium-api
@@ -30,6 +30,9 @@ api-up: ## Démarre tous les services derrière l'unique point d'entrée aetheri
 		mkdir -p observability/secrets; \
 		printf '%s' "$${SOCLE_TOKEN:-}" > observability/secrets/socle-token; \
 		docker compose up -d --build
+
+mongo-up: ## Démarre seulement MongoDB (replica set, 127.0.0.1:27017) pour le développement local
+	GF_ADMIN_PASSWORD=$${GF_ADMIN_PASSWORD:-inutilise} docker compose up -d --wait mongodb
 
 api-down: ## Arrête la plateforme unifiée
 	docker compose down
@@ -53,7 +56,7 @@ socle-lint: ## Formatage et lint strict (identiques à la CI)
 socle-validate: socle-build ## Valide socle.yaml (références croisées)
 	$(SOCLE) validate --spec socle.yaml
 
-socle-serve: socle-build ## Serveur local socle autonome (SQLite, console sur http://127.0.0.1:8080)
+socle-serve: socle-build ## Serveur local socle autonome (MongoDB local requis : make mongo-up)
 	$(SOCLE) serve --bind 127.0.0.1:8080
 
 socle-help: socle-build ## Aide de la CLI socle

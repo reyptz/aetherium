@@ -1,14 +1,19 @@
 import { useCallback, useEffect, useState } from 'react'
-import { api, asArray, fmtDate, fmtRelative } from '../api'
+import { api, asArray, fmtDate, fmtRelative, isNotConfigured } from '../api'
 import Icon from '../components/Icon'
 import {
   EmptyState,
   ErrorBanner,
   Field,
+  NoticeBanner,
   Spinner,
   StatusBadge,
   Surface,
 } from '../components/ui'
+
+function missingNotice(name, variable) {
+  return `${name} n’est pas configuré. Définissez ${variable} sur aetherium-api pour l’afficher ici.`
+}
 
 const TABS = [
   { id: 'platform', label: 'Services & Santé' },
@@ -21,7 +26,6 @@ const TABS = [
 function PlatformTab({ token }) {
   const [health, setHealth] = useState(null)
   const [services, setServices] = useState(null)
-  const [coolifyHealth, setCoolifyHealth] = useState(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
 
@@ -30,15 +34,12 @@ function PlatformTab({ token }) {
     Promise.allSettled([
       api('/health', { token }),
       api('/v1/services', { token }),
-      api('/v1/coolify/health', { token }),
-    ]).then(([h, s, c]) => {
+    ]).then(([h, s]) => {
       const errs = []
       if (h.status === 'fulfilled') setHealth(h.value)
       else errs.push(`health : ${h.reason?.message || h.reason}`)
       if (s.status === 'fulfilled') setServices(s.value)
       else errs.push(`services : ${s.reason?.message || s.reason}`)
-      if (c.status === 'fulfilled') setCoolifyHealth(c.value)
-      else setCoolifyHealth({ status: 'unavailable', error: c.reason?.message })
       setError(errs.join(' · '))
       setLoading(false)
     })
@@ -70,14 +71,14 @@ function PlatformTab({ token }) {
           <div className="mt-1 text-[12px] text-ink-2">configurés sur aetherium-api</div>
         </div>
         <div className="card p-5">
-          <div className="text-[11px] font-medium uppercase tracking-wider text-ink-3">Coolify DB native</div>
+          <div className="text-[11px] font-medium uppercase tracking-wider text-ink-3">Base de données</div>
           <div className="mt-2">
             <StatusBadge
-              status={coolifyHealth?.status === 'ok' ? 'ok' : 'neutral'}
-              label={coolifyHealth?.database === 'ok' ? 'PostgreSQL OK' : 'Non configuré / proxy'}
+              status={upstreams.mongodb ? 'ok' : 'error'}
+              label={upstreams.mongodb ? 'MongoDB configuré' : 'MongoDB non configuré'}
             />
           </div>
-          <div className="mt-1.5 text-[12px] text-ink-2">{coolifyHealth?.service || 'coolify'}</div>
+          <div className="mt-1.5 text-[12px] text-ink-2">socle et Shinra</div>
         </div>
         <div className="card p-5">
           <div className="text-[11px] font-medium uppercase tracking-wider text-ink-3">Plateforme</div>
@@ -121,6 +122,7 @@ function PrometheusTab({ token }) {
   const [promql, setPromql] = useState('up')
   const [result, setResult] = useState(null)
   const [error, setError] = useState('')
+  const [missing, setMissing] = useState(false)
   const [busy, setBusy] = useState(false)
 
   const run = useCallback(async (queryStr) => {
@@ -129,8 +131,10 @@ function PrometheusTab({ token }) {
     try {
       const res = await api(`/v1/observability/prometheus/api/v1/query?query=${encodeURIComponent(queryStr)}`, { token })
       setResult(res)
+      setMissing(false)
     } catch (err) {
-      setError(err.message)
+      if (isNotConfigured(err)) setMissing(true)
+      else setError(err.message)
       setResult(null)
     } finally {
       setBusy(false)
@@ -165,6 +169,7 @@ function PrometheusTab({ token }) {
       </Surface>
 
       <ErrorBanner error={error} onRetry={() => run(promql)} />
+      <NoticeBanner>{missing ? missingNotice('Prometheus', 'AETHERIUM_PROMETHEUS_URL') : null}</NoticeBanner>
 
       <Surface title="Résultats" subtitle={result?.data?.resultType ? `Type : ${result.data.resultType} · ${series.length} série(s)` : 'Réponse Prometheus'} flush>
         {series.length === 0 ? (
@@ -202,6 +207,7 @@ function AlertmanagerTab({ token }) {
   const [alerts, setAlerts] = useState(null)
   const [silences, setSilences] = useState(null)
   const [error, setError] = useState('')
+  const [missing, setMissing] = useState(false)
   const [loading, setLoading] = useState(true)
 
   const load = useCallback(() => {
@@ -211,9 +217,12 @@ function AlertmanagerTab({ token }) {
       api('/v1/observability/alertmanager/api/v2/silences', { token }),
     ]).then(([a, s]) => {
       const errs = []
+      setMissing(isNotConfigured(a.reason) || isNotConfigured(s.reason))
       if (a.status === 'fulfilled') setAlerts(asArray(a.value))
+      else if (isNotConfigured(a.reason)) setAlerts([])
       else errs.push(`alertes : ${a.reason?.message || a.reason}`)
       if (s.status === 'fulfilled') setSilences(asArray(s.value))
+      else if (isNotConfigured(s.reason)) setSilences([])
       else errs.push(`silences : ${s.reason?.message || s.reason}`)
       setError(errs.join(' · '))
       setLoading(false)
@@ -227,6 +236,7 @@ function AlertmanagerTab({ token }) {
   return (
     <div className="grid gap-5">
       <ErrorBanner error={error} onRetry={load} />
+      <NoticeBanner>{missing ? missingNotice('Alertmanager', 'AETHERIUM_ALERTMANAGER_URL') : null}</NoticeBanner>
       {loading && !alerts ? <Spinner label="Chargement Alertmanager…" /> : null}
 
       <Surface title="Alertes actives" subtitle={`${(alerts || []).length} alerte(s)`} flush>
@@ -300,6 +310,7 @@ function GrafanaTab({ token }) {
   const [search, setSearch] = useState('')
   const [dashboards, setDashboards] = useState(null)
   const [error, setError] = useState('')
+  const [missing, setMissing] = useState(false)
   const [loading, setLoading] = useState(true)
 
   const load = useCallback((q = '') => {
@@ -309,8 +320,14 @@ function GrafanaTab({ token }) {
       .then((data) => {
         setDashboards(asArray(data))
         setError('')
+        setMissing(false)
       })
-      .catch((err) => setError(err.message))
+      .catch((err) => {
+        if (isNotConfigured(err)) {
+          setDashboards([])
+          setMissing(true)
+        } else setError(err.message)
+      })
       .finally(() => setLoading(false))
   }, [token])
 
@@ -337,6 +354,7 @@ function GrafanaTab({ token }) {
       </form>
 
       <ErrorBanner error={error} onRetry={() => load(search)} />
+      <NoticeBanner>{missing ? missingNotice('Grafana', 'AETHERIUM_GRAFANA_URL') : null}</NoticeBanner>
 
       <Surface title="Tableaux de bord Grafana" subtitle="Proxifié via /api/v1/observability/grafana" flush>
         {loading ? <Spinner label="Chargement des dashboards…" /> : null}
@@ -384,6 +402,7 @@ function SentryTab({ token }) {
   const [issues, setIssues] = useState(null)
   const [selectedOrg, setSelectedOrg] = useState('')
   const [error, setError] = useState('')
+  const [missing, setMissing] = useState(false)
   const [loading, setLoading] = useState(true)
 
   const loadIssues = useCallback((slug) => {
@@ -401,6 +420,7 @@ function SentryTab({ token }) {
       api('/v1/sentry/0/projects/', { token }),
     ]).then(([o, p]) => {
       const errs = []
+      setMissing(isNotConfigured(o.reason) || isNotConfigured(p.reason))
       if (o.status === 'fulfilled') {
         const list = asArray(o.value)
         setOrgs(list)
@@ -409,10 +429,13 @@ function SentryTab({ token }) {
           setSelectedOrg(firstSlug)
           loadIssues(firstSlug)
         }
+      } else if (isNotConfigured(o.reason)) {
+        setOrgs([])
       } else {
         errs.push(`organisations : ${o.reason?.message || o.reason}`)
       }
       if (p.status === 'fulfilled') setProjects(asArray(p.value))
+      else if (isNotConfigured(p.reason)) setProjects([])
       else errs.push(`projets : ${p.reason?.message || p.reason}`)
       setError(errs.join(' · '))
       setLoading(false)
@@ -426,6 +449,7 @@ function SentryTab({ token }) {
   return (
     <div className="grid gap-5">
       <ErrorBanner error={error} onRetry={load} />
+      <NoticeBanner>{missing ? missingNotice('Sentry', 'AETHERIUM_SENTRY_URL') : null}</NoticeBanner>
       {loading && !orgs ? <Spinner label="Chargement Sentry…" /> : null}
 
       <div className="grid gap-5 lg:grid-cols-2">

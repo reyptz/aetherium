@@ -17,7 +17,7 @@ disponibilité).
 | Kubernetes | GitOps Argo CD (+ Argo Rollouts pour canary/blue-green) | socle écrit le dépôt (digest immuable), Argo CD converge, socle vérifie |
 | VMs RHEL | Ansible (Podman/Quadlet), par lots | Outillage existant du lab, sans agent supplémentaire |
 | Infrastructure | Terraform/OpenTofu, plan puis application du plan approuvé | Ce qui est appliqué est exactement ce qui a été approuvé |
-| Persistance | SQLite (instance unique) ou PostgreSQL (haute disponibilité) | Même code SQL portable ; HA par réplicas sans état |
+| Persistance | MongoDB en replica set (un nœud en lab, trois en production) | Transactions multi-documents ; HA par réplicas sans état |
 | Secrets | Références uniquement (`env:`, `file:`, `vault:`, `aws-sm:`, `azure-kv:`, `gcp-sm:`) | socle ne stocke aucun secret ; valeurs masquées dans tous les journaux |
 | Identité | OIDC (Entra ID, Keycloak, Okta, Google) + jetons d'API hachés | Groupes du fournisseur d'identité → équipes → rôles |
 
@@ -37,7 +37,7 @@ flowchart LR
     WRK[Workers : exécution, vérification, retour arrière]
     SCH[Ordonnanceur : sauvegardes, exercices, RPO, dérive]
   end
-  DB[(PostgreSQL : opérations, releases, incidents, audit chaîné)]
+  DB[(MongoDB : opérations, releases, incidents, audit chaîné)]
   CLI --> API
   UI --> API
   CI --> API
@@ -132,15 +132,17 @@ stateDiagram-v2
 
 ## Haute disponibilité
 
-- Réplicas sans état derrière un Service Kubernetes ; état dans PostgreSQL.
-- Réservation des opérations par `UPDATE … RETURNING` avec `FOR UPDATE SKIP
-  LOCKED` : une opération n'est exécutée que par un seul worker.
+- Réplicas sans état derrière un Service Kubernetes ; état dans MongoDB.
+- Réservation des opérations par `findOneAndUpdate` atomique (statut
+  `queued` → `running`) : une opération n'est exécutée que par un seul worker.
 - Bail renouvelé pendant l'exécution ; à expiration (perte d'un réplica),
   l'opération est marquée en échec, jamais rejouée silencieusement.
 - Verrous à durée limitée (par service, cible, stack, politique) : pas de
   changements concurrents sur la même ressource.
 - Ordonnanceur actif sur un seul réplica (verrou `scheduler`).
-- Chaînage de l'audit sérialisé par verrou consultatif PostgreSQL.
+- Chaînage de l'audit : le numéro de séquence est l'`_id` du document, deux
+  transactions concurrentes ne peuvent pas sceller le même maillon (la perdante
+  est rejouée).
 
 ## Conformité (ISO 27001 / SOC 2, benchmarks CIS)
 

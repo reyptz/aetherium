@@ -3,8 +3,6 @@ use std::time::Duration;
 
 use anyhow::Context;
 use axum::Router;
-use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
 
 use crate::config::{Config, SocleConfig, UpstreamConfig};
 use crate::oidc::OidcClient;
@@ -13,7 +11,6 @@ use crate::shinra;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpstreamKind {
     Socle,
-    Coolify,
     Sentry,
     Prometheus,
     Grafana,
@@ -24,7 +21,6 @@ impl UpstreamKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Socle => "socle",
-            Self::Coolify => "coolify",
             Self::Sentry => "sentry",
             Self::Prometheus => "prometheus",
             Self::Grafana => "grafana",
@@ -45,7 +41,6 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub http: reqwest::Client,
     pub oidc: Option<Arc<OidcClient>>,
-    pub database: Option<PgPool>,
     pub socle: Option<Arc<SocleRuntime>>,
     pub shinra: Option<Arc<shinra::ShinraState>>,
 }
@@ -58,27 +53,17 @@ impl AppState {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let oidc = config.oidc.clone().map(OidcClient::new).map(Arc::new);
-        let database = match config.coolify_database_url.as_deref() {
-            Some(url) => Some(
-                PgPoolOptions::new()
-                    .max_connections(10)
-                    .connect_lazy(url)
-                    .context("URL PostgreSQL Coolify invalide")?,
-            ),
-            None => None,
-        };
         Ok(Self {
             config: Arc::new(config),
             http,
             oidc,
-            database,
             socle: None,
             shinra: None,
         })
     }
 
     /// Démarre les moteurs embarqués (socle si `socle.yaml` est présent,
-    /// shinra toujours). Les erreurs sont journalisées sans interrompre la
+    /// shinra dès que MongoDB est configuré). Les erreurs sont journalisées sans interrompre la
     /// passerelle.
     pub async fn init_engines(&mut self) {
         if let Some(socle_cfg) = self.config.socle.clone() {
@@ -89,6 +74,9 @@ impl AppState {
                 }
                 Err(e) => tracing::error!("moteur socle embarqué indisponible : {e:#}"),
             }
+        }
+        if self.config.mongodb_url.is_none() {
+            return;
         }
         match shinra::ShinraState::new(Arc::clone(&self.config)).await {
             Ok(state) => {
@@ -102,7 +90,6 @@ impl AppState {
     pub fn upstream(&self, kind: UpstreamKind) -> Option<&UpstreamConfig> {
         match kind {
             UpstreamKind::Socle => self.config.socle_remote.as_ref(),
-            UpstreamKind::Coolify => self.config.coolify.as_ref(),
             UpstreamKind::Sentry => self.config.sentry.as_ref(),
             UpstreamKind::Prometheus => self.config.prometheus.as_ref(),
             UpstreamKind::Grafana => self.config.grafana.as_ref(),
@@ -117,23 +104,7 @@ async fn build_socle(cfg: &SocleConfig, jwt_secret: &str) -> anyhow::Result<Socl
         .with_context(|| format!("lecture de la spec {}", cfg.spec.display()))?;
     let spec = socle_core::spec::Spec::from_yaml(&text)?;
 
-    if let Some(path) = cfg
-        .database_url
-        .strip_prefix("sqlite://")
-        .or_else(|| cfg.database_url.strip_prefix("sqlite:"))
-        .and_then(|p| p.split('?').next())
-        && let Some(parent) = std::path::Path::new(path)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)?;
-    }
     let store = socle::store::Store::connect(&cfg.database_url).await?;
-    if !store.is_postgres() {
-        tracing::warn!(
-            "base SQLite socle : instance unique. Utilisez PostgreSQL pour la haute disponibilité."
-        );
-    }
 
     let runner = Arc::new(socle::executor::ProcessRunner::new(
         cfg.repo_root.clone(),

@@ -12,8 +12,6 @@ import {
   Surface,
 } from '../components/ui'
 import { OperationDetails, SocleOperationForm } from '../components/SocleModals'
-import { CoolifyProjects, CoolifyServers } from '../components/CoolifyResources'
-import AppDetail from './AppDetail'
 
 function opKind(op) {
   return op?.request?.action?.kind || op?.kind || 'opération'
@@ -50,61 +48,39 @@ function QueueRow({ item, busyKey, onInspect, onReject, onApprove, onCancel }) {
         </p>
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        {item.kind === 'socle' ? (
-          <>
-            <button type="button" className="btn btn-sm btn-ghost" onClick={() => onInspect(item.id)}>
-              Inspecter
-            </button>
-            {item.status === 'awaiting_approval' ? (
-              <>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-danger"
-                  disabled={busyKey === item.id}
-                  onClick={() => onReject(item)}
-                >
-                  Rejeter
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-success"
-                  disabled={busyKey === item.id}
-                  onClick={() => onApprove(item.raw)}
-                >
-                  Approuver
-                </button>
-              </>
-            ) : null}
-            {['queued', 'running', 'in_progress', 'awaiting_approval'].includes(item.status) ? (
+          <button type="button" className="btn btn-sm btn-ghost" onClick={() => onInspect(item.id)}>
+            Inspecter
+          </button>
+          {item.status === 'awaiting_approval' ? (
+            <>
               <button
                 type="button"
                 className="btn btn-sm btn-danger"
                 disabled={busyKey === item.id}
-                onClick={() => onCancel(item)}
+                onClick={() => onReject(item)}
               >
-                Annuler
+                Rejeter
               </button>
-            ) : null}
-          </>
-        ) : (
-          <button
-            type="button"
-            className="btn btn-sm btn-ghost"
-            onClick={() => onInspect(item.id, 'coolify')}
-          >
-            Détail
-          </button>
-        )}
-        {item.kind === 'coolify' && isActiveStatus(item.status) ? (
-          <button
-            type="button"
-            className="btn btn-sm btn-danger"
-            disabled={busyKey === item.id}
-            onClick={() => onCancel(item)}
-          >
-            Annuler
-          </button>
-        ) : null}
+              <button
+                type="button"
+                className="btn btn-sm btn-success"
+                disabled={busyKey === item.id}
+                onClick={() => onApprove(item.raw)}
+              >
+                Approuver
+              </button>
+            </>
+          ) : null}
+          {['queued', 'running', 'in_progress', 'awaiting_approval'].includes(item.status) ? (
+            <button
+              type="button"
+              className="btn btn-sm btn-danger"
+              disabled={busyKey === item.id}
+              onClick={() => onCancel(item)}
+            >
+              Annuler
+            </button>
+          ) : null}
       </div>
     </div>
   )
@@ -112,15 +88,12 @@ function QueueRow({ item, busyKey, onInspect, onReject, onApprove, onCancel }) {
 
 export default function Workloads({
   token,
-  subTab = 'apps',
+  subTab = 'socle',
   onSubTabChange,
-  initialApp,
   initialOpId,
   openNewSocle,
   onClearInitials,
 }) {
-  const [apps, setApps] = useState(null)
-  const [deployments, setDeployments] = useState(null)
   const [environments, setEnvironments] = useState(null)
   const [operations, setOperations] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -129,14 +102,11 @@ export default function Workloads({
 
   const [query, setQuery] = useState('')
   const [queueFilter, setQueueFilter] = useState('all')
-  const [selectedApp, setSelectedApp] = useState(null)
   const [socleForm, setSocleForm] = useState(null)
   const [inspectOpId, setInspectOpId] = useState(null)
-  const [inspectDep, setInspectDep] = useState(null)
   const [confirmState, setConfirmState] = useState(null)
   const [busyKey, setBusyKey] = useState('')
 
-  const activeApp = selectedApp || initialApp
   const activeOpId = inspectOpId || initialOpId
   const activeSocleForm = socleForm || (openNewSocle ? {} : null)
 
@@ -146,18 +116,10 @@ export default function Workloads({
       setError('')
     }
     Promise.allSettled([
-      api('/v1/coolify/applications', { token }),
-      api('/v1/coolify/deployments', { token }),
       api('/v1/socle/environments', { token }),
       api('/v1/socle/operations?limit=50', { token }),
-    ]).then(([appsRes, depsRes, envsRes, opsRes]) => {
+    ]).then(([envsRes, opsRes]) => {
       const errs = []
-      if (appsRes.status === 'fulfilled') setApps(asArray(appsRes.value))
-      else errs.push(`applications : ${appsRes.reason?.message || appsRes.reason}`)
-
-      if (depsRes.status === 'fulfilled') setDeployments(asArray(depsRes.value))
-      else errs.push(`déploiements : ${depsRes.reason?.message || depsRes.reason}`)
-
       if (envsRes.status === 'fulfilled') setEnvironments(asArray(envsRes.value))
       else errs.push(`environnements : ${envsRes.reason?.message || envsRes.reason}`)
 
@@ -172,17 +134,6 @@ export default function Workloads({
   useEffect(() => {
     queueMicrotask(() => load())
   }, [load])
-
-  const filteredApps = useMemo(() => {
-    const list = apps || []
-    const needle = query.trim().toLowerCase()
-    if (!needle) return list
-    return list.filter((app) =>
-      [app.name, app.uuid, app.fqdn, app.git_repository, app.git_branch, app.status]
-        .filter(Boolean)
-        .some((v) => String(v).toLowerCase().includes(needle)),
-    )
-  }, [apps, query])
 
   const filteredEnvs = useMemo(() => {
     const list = environments || []
@@ -206,17 +157,7 @@ export default function Workloads({
       createdAt: op.created_at,
       raw: op,
     }))
-    const deps = (deployments || []).map((dep, idx) => ({
-      kind: 'coolify',
-      id: dep.deployment_uuid || dep.uuid || `dep-${idx}`,
-      title: `deploy · ${dep.application_name || dep.application_id || 'Application'}`,
-      subtitle: `Coolify · commit ${dep.commit || '—'}${dep.rollback ? ' · rollback' : ''}`,
-      status: dep.status,
-      createdAt: dep.created_at,
-      raw: dep,
-    }))
-
-    const merged = [...ops, ...deps].sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))
+    const merged = ops.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))
     const needle = query.trim().toLowerCase()
 
     return merged.filter((item) => {
@@ -225,13 +166,12 @@ export default function Workloads({
       if (!needle) return true
       return [item.id, item.title, item.subtitle, item.status].some((v) => String(v).toLowerCase().includes(needle))
     })
-  }, [operations, deployments, queueFilter, query])
+  }, [operations, queueFilter, query])
 
-  const activeQueueCount = useMemo(() => {
-    const activeOps = (operations || []).filter((o) => isActiveStatus(o.status)).length
-    const activeDeps = (deployments || []).filter((d) => isActiveStatus(d.status)).length
-    return activeOps + activeDeps
-  }, [operations, deployments])
+  const activeQueueCount = useMemo(
+    () => (operations || []).filter((o) => isActiveStatus(o.status)).length,
+    [operations],
+  )
 
   async function runConfirmed(reason) {
     if (!confirmState) return
@@ -282,8 +222,7 @@ export default function Workloads({
   }
 
   function requestCancel(item) {
-    if (item.kind === 'socle') {
-      setConfirmState({
+    setConfirmState({
         key: item.id,
         title: `Annuler ${item.id} ?`,
         description: 'L’exécution en cours sera interrompue.',
@@ -293,18 +232,6 @@ export default function Workloads({
         body: { reason: 'annulation depuis la console' },
         successMessage: `Opération ${item.id} annulée.`,
       })
-    } else {
-      setConfirmState({
-        key: item.id,
-        title: `Annuler le déploiement ${item.id} ?`,
-        description: 'Coolify interrompra le build ou le déploiement en cours.',
-        confirmLabel: 'Annuler le déploiement',
-        tone: 'danger',
-        path: `/v1/coolify/deployments/${item.id}/cancel`,
-        body: {},
-        successMessage: `Déploiement ${item.id} annulé.`,
-      })
-    }
   }
 
   const QUEUE_FILTERS = [
@@ -321,17 +248,6 @@ export default function Workloads({
           role="tablist"
           aria-label="Sous-vues Workloads"
         >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === 'apps'}
-            className={subTab === 'apps' ? 'segmented-btn is-active' : 'segmented-btn'}
-            onClick={() => onSubTabChange('apps')}
-          >
-            <Icon name="apps" className="text-[11.5px]" />
-            Applications
-            <Count value={apps ? apps.length : '—'} />
-          </button>
           <button
             type="button"
             role="tab"
@@ -354,111 +270,19 @@ export default function Workloads({
             File d’exécution
             <Count value={activeQueueCount} />
           </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === 'projects'}
-            className={subTab === 'projects' ? 'segmented-btn is-active' : 'segmented-btn'}
-            onClick={() => onSubTabChange('projects')}
-          >
-            <Icon name="projects" className="text-[11.5px]" />
-            Projets
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === 'servers'}
-            className={subTab === 'servers' ? 'segmented-btn is-active' : 'segmented-btn'}
-            onClick={() => onSubTabChange('servers')}
-          >
-            <Icon name="servers" className="text-[11.5px]" />
-            Serveurs
-          </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <SearchInput value={query} onChange={setQuery} placeholder="Filtrer…" />
-          {subTab === 'socle' || subTab === 'queue' ? (
-            <button type="button" className="btn btn-primary" onClick={() => setSocleForm({})}>
-              Nouvelle opération
-            </button>
-          ) : null}
+          <button type="button" className="btn btn-primary" onClick={() => setSocleForm({})}>
+            Nouvelle opération
+          </button>
         </div>
       </div>
 
       <ErrorBanner error={error} onRetry={() => load(true)} />
       <SuccessBanner message={message} onDismiss={() => setMessage('')} />
-      {loading && !apps && !environments ? <Spinner label="Chargement des workloads…" /> : null}
-
-      {subTab === 'apps' && !loading ? (
-        <Surface
-          title="Applications Coolify"
-          subtitle="Cliquez sur une application pour ouvrir l’inspecteur (variables, logs, rollback)"
-          flush
-        >
-          {filteredApps.length === 0 ? (
-            <EmptyState
-              title="Aucune application"
-              hint={query ? 'Modifiez votre recherche.' : 'Aucune application Coolify détectée.'}
-            />
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Application</th>
-                    <th>Statut</th>
-                    <th>Dépôt &amp; Branche</th>
-                    <th>Build</th>
-                    <th>Mis à jour</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredApps.map((app) => (
-                    <tr key={app.uuid} className="is-clickable" onClick={() => setSelectedApp(app)}>
-                      <td>
-                        <strong className="font-semibold text-ink">{app.name || app.uuid}</strong>
-                        {app.fqdn ? <div className="mono text-[12px] text-ink-2">{app.fqdn}</div> : null}
-                      </td>
-                      <td>
-                        <StatusBadge status={app.status} />
-                      </td>
-                      <td>
-                        <div className="mono text-[12.5px] text-ink">{app.git_repository || '—'}</div>
-                        <div className="mono text-[12px] text-ink-2">{app.git_branch || '—'}</div>
-                      </td>
-                      <td className="text-ink-2">{app.build_pack || '—'}</td>
-                      <td className="tnum text-[12.5px] text-ink-2">{fmtRelative(app.updated_at)}</td>
-                      <td onClick={(e) => e.stopPropagation()}>
-                        <div className="flex justify-end">
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() =>
-                              setConfirmState({
-                                key: `deploy-${app.uuid}`,
-                                title: `Déployer ${app.name || app.uuid} ?`,
-                                description: 'Un nouveau build Coolify sera lancé immédiatement.',
-                                confirmLabel: 'Déployer',
-                                path: '/v1/coolify/deploy',
-                                body: { uuid: app.uuid },
-                                successMessage: `Déploiement de ${app.name || app.uuid} demandé.`,
-                              })
-                            }
-                          >
-                            Déployer
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </Surface>
-      ) : null}
+      {loading && !environments ? <Spinner label="Chargement des workloads…" /> : null}
 
       {subTab === 'socle' && !loading ? (
         <div className="grid gap-4">
@@ -560,8 +384,8 @@ export default function Workloads({
 
       {subTab === 'queue' && !loading ? (
         <Surface
-          title="File d’exécution unifiée"
-          subtitle="Opérations Socle et déploiements Coolify"
+          title="File d’exécution"
+          subtitle="Opérations Socle en attente, en cours et terminées"
           flush
           actions={
             <div className="segmented" role="group" aria-label="Filtrer la file">
@@ -582,7 +406,7 @@ export default function Workloads({
           {queueItems.length === 0 ? (
             <EmptyState
               title="Aucun élément dans la file"
-              hint="Les opérations Socle et déploiements Coolify apparaîtront ici."
+              hint="Les opérations Socle apparaîtront ici."
             />
           ) : (
             <div>
@@ -591,15 +415,7 @@ export default function Workloads({
                   key={`${item.kind}-${item.id}`}
                   item={item}
                   busyKey={busyKey}
-                  onInspect={(id, kind) => {
-                    if (kind === 'coolify') {
-                      api(`/v1/coolify/deployments/${id}`, { token })
-                        .then((data) => setInspectDep(data))
-                        .catch((err) => setError(err.message))
-                    } else {
-                      setInspectOpId(id)
-                    }
-                  }}
+                  onInspect={(id) => setInspectOpId(id)}
                   onReject={requestReject}
                   onApprove={approveOp}
                   onCancel={requestCancel}
@@ -608,58 +424,6 @@ export default function Workloads({
             </div>
           )}
         </Surface>
-      ) : null}
-
-      {subTab === 'projects' ? <CoolifyProjects token={token} query={query} /> : null}
-      {subTab === 'servers' ? <CoolifyServers token={token} query={query} /> : null}
-
-      {inspectDep ? (
-        <div
-          className="fixed inset-0 z-[70] grid animate-fade-in place-items-center p-5 backdrop-blur-sm"
-          style={{ background: 'var(--overlay)' }}
-          onClick={(e) => e.target === e.currentTarget && setInspectDep(null)}
-        >
-          <div className="flex w-[min(540px,100%)] animate-scale-in flex-col overflow-hidden rounded-2xl border border-hairline bg-surface shadow-elevated" role="dialog" aria-modal="true" aria-label="Détail déploiement">
-            <header className="flex items-start justify-between gap-4 border-b border-hairline px-6 py-4">
-              <div>
-                <h2 className="text-[15px] font-semibold tracking-tight text-ink">Déploiement Coolify</h2>
-                <p className="mono mt-1 text-[12px] text-ink-2">{inspectDep.deployment_uuid || inspectDep.uuid}</p>
-              </div>
-              <button type="button" className="btn btn-sm btn-ghost" onClick={() => setInspectDep(null)}>Fermer</button>
-            </header>
-            <div className="grid gap-3 px-6 py-5">
-              <div className="flex items-center gap-2">
-                <StatusBadge status={inspectDep.status} />
-                {inspectDep.force_rebuild ? <span className="tag">force_rebuild</span> : null}
-              </div>
-              <dl className="grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-hairline bg-hairline sm:grid-cols-2">
-                {[
-                  ['Application', inspectDep.application_name || inspectDep.application_id],
-                  ['Commit', inspectDep.commit],
-                  ['PR ID', inspectDep.pull_request_id ?? '—'],
-                  ['Créé le', fmtDate(inspectDep.created_at)],
-                ].map(([k, v]) => (
-                  <div key={k} className="grid content-start gap-1 bg-surface p-3.5">
-                    <dt className="text-[11px] font-medium uppercase tracking-wider text-ink-3">{k}</dt>
-                    <dd className="mono text-[13px] font-semibold text-ink">{v || '—'}</dd>
-                  </div>
-                ))}
-              </dl>
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {activeApp ? (
-        <AppDetail
-          app={activeApp}
-          token={token}
-          onClose={() => {
-            setSelectedApp(null)
-            onClearInitials?.()
-          }}
-          onChanged={load}
-        />
       ) : null}
 
       {activeSocleForm ? (

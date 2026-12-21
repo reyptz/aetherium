@@ -53,8 +53,10 @@ cd aetherium-crypto && python -m pytest -q
 cd aetherium-ops/infrastructure/terraform/<cloud> && terraform fmt -check -recursive
 ```
 
-Les tests PostgreSQL du backend sont optionnels en local : définissez
-`SOCLE_TEST_POSTGRES_URL` pour les lancer, sinon la CI s'en charge.
+Les tests du backend ont besoin d'un MongoDB en replica set (`make mongo-up`
+dans `aetherium-ops/`). Pointez-les dessus avec
+`AETHERIUM_TEST_MONGODB_URL=mongodb://127.0.0.1:27017/?directConnection=true` ;
+chaque test crée sa propre base.
 
 ## Proposer une pull request
 
@@ -84,8 +86,9 @@ relecture.
 - **socle** : une nouvelle action doit passer par le circuit existant
   (portes → approbation → exécution → vérification) et écrire dans le journal
   d'audit.
-- **Données de démo** : la console doit continuer de fonctionner en mode démo
-  (`src/demo.js`) quand vous ajoutez un appel d'API.
+- **Pas de données factices** : la console n'affiche que ce que renvoie
+  `aetherium-api`. Une vue sans données affiche un état vide explicite, jamais
+  des valeurs inventées. Les jeux de données fictifs sont réservés aux tests.
 
 ## Code de conduite
 

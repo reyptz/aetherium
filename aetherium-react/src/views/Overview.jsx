@@ -11,20 +11,14 @@ import {
   Surface,
 } from '../components/ui'
 
-function lengthOf(value) {
-  if (Array.isArray(value)) return value.length
-  if (Array.isArray(value?.data)) return value.data.length
-  if (Array.isArray(value?.items)) return value.items.length
-  return 0
-}
-
 function socleSummary(data) {
   const environments = asArray(data?.environments)
   const services = environments.flatMap((env) => asArray(env?.services))
   const driftCount = services.filter((s) => s?.drift).length
+  const serviceNames = new Set(services.map((s) => s?.name ?? s?.service).filter(Boolean))
   return {
     environments: environments.length,
-    services: services.length,
+    services: serviceNames.size || services.length,
     driftCount,
     awaiting: asArray(data?.awaiting_approval),
     running: asArray(data?.running),
@@ -140,14 +134,9 @@ export default function Overview({ token, onNavigate, onNewSocleOp, onInspectOp 
   if (!data) return <ErrorBanner error={error} onRetry={() => load(true)} />
 
   const socle = data.socle || {}
-  const coolify = data.coolify || {}
+  const database = data.database || {}
   const socleData = socle.ok ? socle.data : null
   const summary = socleSummary(socleData)
-  const apps = asArray(coolify.applications?.data ?? coolify.applications)
-  const deployments = asArray(coolify.deployments?.data ?? coolify.deployments)
-  const activeDeployments = deployments.filter((d) =>
-    ['in_progress', 'queued', 'running', 'building'].includes(String(d.status).toLowerCase()),
-  )
 
   const attentionParts = []
   if (summary.awaiting.length > 0)
@@ -157,12 +146,21 @@ export default function Overview({ token, onNavigate, onNewSocleOp, onInspectOp 
   if (summary.incidents.length > 0)
     attentionParts.push(`${summary.incidents.length} incident${summary.incidents.length > 1 ? 's' : ''} ouvert${summary.incidents.length > 1 ? 's' : ''}`)
 
-  const allHealthy = socle.ok && coolify.applications?.ok && attentionParts.length === 0
+  if (database.configured === false) attentionParts.unshift('MongoDB non configuré (AETHERIUM_MONGODB_URL)')
+  else if (!socle.ok) attentionParts.unshift('socle indisponible')
+  const allHealthy = socle.ok && attentionParts.length === 0
 
   const plans = [
-    { label: 'Socle Control Plane', ok: socle.ok, okLabel: 'Connecté', koLabel: 'Indisponible' },
-    { label: 'Coolify Applications', ok: coolify.applications?.ok, okLabel: 'Connecté', koLabel: 'Erreur' },
-    { label: 'Coolify Déploiements', ok: coolify.deployments?.ok, okLabel: 'Connecté', koLabel: 'Erreur' },
+    {
+      label: 'Socle Control Plane',
+      status: socle.ok ? 'ok' : 'error',
+      badge: socle.ok ? 'Connecté' : 'Indisponible',
+    },
+    {
+      label: 'Base MongoDB',
+      status: database.configured ? (socle.ok ? 'ok' : 'warning') : 'error',
+      badge: database.configured ? (socle.ok ? 'Connectée' : 'Configurée') : 'Non configurée',
+    },
   ]
 
   return (
@@ -182,11 +180,11 @@ export default function Overview({ token, onNavigate, onNewSocleOp, onInspectOp 
           <p className="max-w-[68ch] text-[14px] text-ink-2">
             {attentionParts.length > 0
               ? attentionParts.join(' · ')
-              : 'Toutes les plateformes Socle et Coolify sont opérationnelles.'}
+              : 'Socle et sa base MongoDB sont opérationnels.'}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <button type="button" className="btn" onClick={() => onNavigate('workloads', 'apps')}>
+          <button type="button" className="btn" onClick={() => onNavigate('workloads', 'socle')}>
             <Icon name="workloads" className="text-[12px] text-ink-2" />
             Explorer Workloads
           </button>
@@ -202,11 +200,11 @@ export default function Overview({ token, onNavigate, onNewSocleOp, onInspectOp 
 
       <div className="grid grid-cols-[repeat(auto-fit,minmax(220px,1fr))] gap-3.5">
         <KpiCard
-          label="Applications Coolify"
-          value={apps.length}
-          meta={`${activeDeployments.length} déploiement${activeDeployments.length > 1 ? 's' : ''} actif${activeDeployments.length > 1 ? 's' : ''}`}
-          onClick={() => onNavigate('workloads', 'apps')}
-          icon={<Icon name="apps" className="text-[13px]" />}
+          label="Opérations en cours"
+          value={summary.running.length}
+          meta="File d’exécution Socle"
+          onClick={() => onNavigate('workloads', 'queue')}
+          icon={<Icon name="queue" className="text-[13px]" />}
         />
         <KpiCard
           label="Services Socle"
@@ -227,7 +225,7 @@ export default function Overview({ token, onNavigate, onNewSocleOp, onInspectOp 
           label="Incidents ouverts"
           value={summary.incidents.length}
           tone={summary.incidents.length > 0 ? 'text-bad-ink' : undefined}
-          meta={`${lengthOf(coolify.projects?.data ?? coolify.projects)} projet(s) Coolify`}
+          meta="Socle Ops · incidents"
           onClick={() => onNavigate('socleops')}
           icon={<Icon name="incidents" className="text-[13px]" />}
         />
@@ -306,8 +304,8 @@ export default function Overview({ token, onNavigate, onNewSocleOp, onInspectOp 
 
         <div className="grid gap-4">
           <Surface
-            title="File active Coolify"
-            subtitle="Déploiements en cours ou récents"
+            title="Opérations en cours"
+            subtitle="Exécutions Socle actives"
             flush
             actions={
               <button type="button" className="btn btn-sm btn-ghost" onClick={() => onNavigate('workloads', 'queue')}>
@@ -315,27 +313,30 @@ export default function Overview({ token, onNavigate, onNewSocleOp, onInspectOp 
               </button>
             }
           >
-            {deployments.length === 0 ? (
-              <EmptyState title="Aucun déploiement récent" />
+            {summary.running.length === 0 ? (
+              <EmptyState title="Aucune opération en cours" />
             ) : (
               <div>
-                {deployments.slice(0, 5).map((dep, i) => (
-                  <Row key={dep.deployment_uuid || dep.uuid || i} aside={<StatusBadge status={dep.status} />}>
-                    <strong className="truncate text-[13.5px] font-semibold text-ink">
-                      {dep.application_name || dep.application_id || 'Application'}
-                    </strong>
-                    <p className="mono truncate text-[12px] text-ink-2">
-                      {dep.commit || dep.deployment_uuid || '—'} · {fmtRelative(dep.created_at)}
-                    </p>
-                  </Row>
-                ))}
+                {summary.running.slice(0, 5).map((op) => {
+                  const action = op.request?.action || {}
+                  return (
+                    <Row key={op.id} aside={<StatusBadge status={op.status} />}>
+                      <strong className="truncate text-[13.5px] font-semibold text-ink">
+                        {action.kind || 'opération'} · {action.service || action.subject || op.id}
+                      </strong>
+                      <p className="mono truncate text-[12px] text-ink-2">
+                        {op.request?.environment || '—'} · {fmtRelative(op.created_at)}
+                      </p>
+                    </Row>
+                  )
+                })}
               </div>
             )}
           </Surface>
 
           <Surface title="Connectivité des plans" flush>
             {plans.map((plan) => (
-              <Row key={plan.label} aside={<StatusBadge status={plan.ok ? 'ok' : 'error'} label={plan.ok ? plan.okLabel : plan.koLabel} />}>
+              <Row key={plan.label} aside={<StatusBadge status={plan.status} label={plan.badge} />}>
                 <span className="text-[13.5px] text-ink">{plan.label}</span>
               </Row>
             ))}

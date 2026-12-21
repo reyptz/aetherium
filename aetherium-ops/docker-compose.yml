@@ -13,8 +13,7 @@ services:
       AETHERIUM_USERS: "${AETHERIUM_USERS:-[]}"
       AETHERIUM_SOCLE_SPEC: /repo/socle.yaml
       AETHERIUM_SOCLE_REPO_ROOT: /repo
-      AETHERIUM_SOCLE_DATABASE_URL: sqlite:/data/socle/socle.db?mode=rwc
-      AETHERIUM_SHINRA_DATABASE_URL: sqlite:/data/shinra/shinra_defense.db?mode=rwc
+      AETHERIUM_MONGODB_URL: mongodb://mongodb:27017/aetherium?replicaSet=rs0
       AETHERIUM_SHINRA_DATA_DIR: /data/shinra/honeypots
       SHINRA_RUNTIME: "${SHINRA_RUNTIME:-docker}"
       AETHERIUM_PROMETHEUS_URL: http://prometheus:9090
@@ -25,6 +24,8 @@ services:
       - aetherium-data:/data
       - /var/run/docker.sock:/var/run/docker.sock
     depends_on:
+      mongodb:
+        condition: service_healthy
       prometheus:
         condition: service_healthy
       grafana:
@@ -36,6 +37,30 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+
+  # Base unique d'Aetherium (socle et Shinra). Replica set à un nœud : les
+  # transactions MongoDB lient chaque changement d'état à son audit.
+  # Port publié sur 127.0.0.1 pour `cargo run` en local (directConnection).
+  mongodb:
+    image: mongo:8.0
+    restart: unless-stopped
+    command: ["--replSet", "rs0", "--bind_ip_all"]
+    ports:
+      - "127.0.0.1:27017:27017"
+    volumes:
+      - mongodb-data:/data/db
+    healthcheck:
+      # Initialise le replica set au premier démarrage, puis vérifie qu'il est primaire.
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - "try { rs.status().ok } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'mongodb:27017' }] }).ok }; db.hello().isWritablePrimary || quit(1)"
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 10s
 
   node-exporter:
     image: prom/node-exporter@sha256:1b4e4438faca4dd7e001dd445d161a4a2091b0fededa84093b3a8dfeae1f1be0
@@ -82,4 +107,5 @@ services:
 
 volumes:
   aetherium-data:
+  mongodb-data:
   grafana-data:

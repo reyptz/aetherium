@@ -7,10 +7,10 @@
 ```bash
 make socle-build                       # binaire : aetherium-api/target/release/socle
 socle validate                          # contrôle complet de socle.yaml
-socle --local status                    # moteur embarqué, base .socle/socle.db
+socle --local status                    # moteur embarqué, MongoDB local (make mongo-up)
 ```
 
-Le mode `--local` exécute exactement le même moteur sur une base SQLite locale.
+Le mode `--local` exécute exactement le même moteur, directement sur la base MongoDB.
 Il convient au lab et à la CI. Les opérations soumises à approbation exigent le
 serveur, car le demandeur ne peut pas s'approuver lui-même.
 
@@ -19,7 +19,8 @@ serveur, car le demandeur ne peut pas s'approuver lui-même.
 1. **Amorçage de l'état Terraform** (une fois) : créer le bucket S3
    `aetherium-tfstate`, versionné, chiffré KMS, accès public bloqué.
    Les fichiers `infrastructure/terraform/aws/backend/<env>.hcl` y pointent.
-2. **Base PostgreSQL** : 14 ou plus, TLS imposé (`sslmode=verify-full`).
+2. **Base MongoDB** : 7 ou plus, en replica set (transactions), TLS imposé
+   (`tls=true` dans l'URL), authentification par utilisateur dédié.
 3. **Secrets Kubernetes** (via External Secrets Operator) dans le namespace
    `socle` : `socle-database` (clé `url`), `socle-git` (`id_ed25519`,
    `known_hosts` : clé de déploiement en écriture sur le dépôt), et en option
@@ -33,7 +34,7 @@ serveur, car le demandeur ne peut pas s'approuver lui-même.
    ses workers et l'ordonnanceur démarrent avec le processus.
 6. **Premier administrateur** (accès direct à la base, une fois) :
    ```bash
-   SOCLE_DATABASE_URL=postgres://… socle token create --bootstrap \
+   SOCLE_DATABASE_URL=mongodb://… socle token create --bootstrap \
      --name amorcage --subject admin@exemple.fr --team platform --ttl 1d
    ```
    Configurez ensuite l'OIDC (`SOCLE_OIDC_ISSUER`, `SOCLE_OIDC_AUDIENCE`) ; les
@@ -47,7 +48,7 @@ serveur, car le demandeur ne peut pas s'approuver lui-même.
 
 | Variable | Rôle |
 |---|---|
-| `SOCLE_DATABASE_URL` | `postgres://…` (HA) ou `sqlite:chemin?mode=rwc` |
+| `SOCLE_DATABASE_URL` | `mongodb://…` ou `mongodb+srv://…` (replica set requis) |
 | `SOCLE_SPEC`, `SOCLE_REPO_ROOT` | spécification et dépôt de travail |
 | `SOCLE_BIND`, `SOCLE_WORKERS`, `SOCLE_PUBLIC_URL` | écoute, parallélisme, liens des notifications |
 | `SOCLE_OIDC_ISSUER`, `SOCLE_OIDC_AUDIENCE`, `SOCLE_OIDC_GROUPS_CLAIM`, `SOCLE_OIDC_SUBJECT_CLAIM` | authentification SSO |

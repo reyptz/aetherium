@@ -1,6 +1,5 @@
 mod auth;
 mod config;
-mod coolify;
 mod error;
 mod oidc;
 mod proxy;

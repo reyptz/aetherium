@@ -12,7 +12,6 @@ const NAV_ITEMS = [
 
 export default function Shell({
   user,
-  isDemo,
   view,
   theme,
   onNavigate,
@@ -59,20 +58,13 @@ export default function Shell({
 
             <span className="h-4 w-px bg-hairline max-sm:hidden" aria-hidden="true" />
 
-            {isDemo ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-warn/30 bg-warn-soft px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-warn-ink">
-                <span className="size-1.5 rounded-full bg-warn" aria-hidden="true" />
-                Démo
-              </span>
-            ) : (
-              <span
-                className="inline-flex items-center gap-1.5 rounded-full border border-good/25 bg-good-soft px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-good-ink"
-                title="Connecté à aetherium-api"
-              >
-                <span className="size-1.5 animate-pulse-ring rounded-full bg-good" aria-hidden="true" />
-                Live
-              </span>
-            )}
+            <span
+              className="inline-flex items-center gap-1.5 rounded-full border border-good/25 bg-good-soft px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-good-ink"
+              title="Connecté à aetherium-api"
+            >
+              <span className="size-1.5 animate-pulse-ring rounded-full bg-good" aria-hidden="true" />
+              Live
+            </span>
           </div>
 
           <div className="flex items-center gap-1.5">
@@ -164,7 +156,7 @@ export default function Shell({
 
       <footer className="border-t border-hairline/70 py-4 text-[12px] text-ink-3">
         <div className="mx-auto flex w-[min(1320px,100%)] flex-wrap items-center justify-between gap-2 px-5 max-sm:px-3.5">
-          <span>Aetherium · Plan de contrôle souverain (Socle, Coolify, Shinra, Observabilité)</span>
+          <span>Aetherium · Plan de contrôle souverain (Socle, Shinra, Observabilité)</span>
           <button
             type="button"
             className="inline-flex items-center gap-1.5 border-0 bg-transparent p-0 text-[12px] text-ink-3 transition-colors hover:text-ink"

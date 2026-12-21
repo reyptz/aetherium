@@ -1,14 +1,8 @@
-import { demoApi } from './demo'
-
 export const API_BASE = import.meta.env.VITE_AETHERIUM_API_URL || '/api'
 export const SESSION_KEY = 'aetherium.session'
 export const THEME_KEY = 'aetherium.theme'
 
 export async function api(path, { method = 'GET', body, token } = {}) {
-  if (token === 'demo-token') {
-    return demoApi(path, { method, body })
-  }
-
   const headers = {}
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   if (token) headers.Authorization = `Bearer ${token}`
@@ -37,10 +31,16 @@ export async function api(path, { method = 'GET', body, token } = {}) {
       `HTTP ${response.status}`
     const error = new Error(message)
     error.status = response.status
+    error.code = data?.error?.code
     error.data = data
     throw error
   }
   return data
+}
+
+/** Intégration optionnelle absente de la configuration de l'API (pas une panne). */
+export function isNotConfigured(error) {
+  return error?.code === 'not_configured'
 }
 
 export function loadSession() {
@@ -58,11 +58,10 @@ export function loadSession() {
   }
 }
 
-export function saveSession({ token, user, expires_in, demo = false }) {
+export function saveSession({ token, user, expires_in }) {
   const session = {
     token,
     user,
-    demo,
     expires_at: Date.now() + Number(expires_in || 3600) * 1000,
   }
   sessionStorage.setItem(SESSION_KEY, JSON.stringify(session))

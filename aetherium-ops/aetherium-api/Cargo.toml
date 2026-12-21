@@ -32,7 +32,7 @@ clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.3"
 jsonwebtoken = "9"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "any", "sqlite", "postgres"] }
+mongodb = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "signal", "time", "fs", "io-util", "sync", "net"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["set-header", "timeout", "limit"] }
@@ -51,7 +51,7 @@ unwrap_used = "warn"
 
 [package]
 name = "aetherium-api"
-description = "Passerelle unifiée Aetherium : JWT, console de déploiement, socle et Shinra embarqués, relais Coolify."
+description = "Passerelle unifiée Aetherium : JWT, console de déploiement, socle et Shinra embarqués sur MongoDB."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
@@ -78,7 +78,7 @@ serde_norway = "0.9"
 sha2 = "0.10"
 socle = { path = "crates/socle" }
 socle-core = { path = "crates/socle-core" }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "postgres", "chrono", "uuid", "json", "macros", "any"] }
+mongodb.workspace = true
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "process"] }
 tower = { version = "0.5", features = ["util"] }

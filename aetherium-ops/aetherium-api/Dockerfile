@@ -14,7 +14,7 @@ RUN apt-get update \
     && useradd --system --uid 10001 --home-dir /app --create-home aetherium
 COPY --from=build /src/target/release/aetherium-api /usr/local/bin/aetherium-api
 COPY --from=build /src/target/release/socle /usr/local/bin/socle
-RUN mkdir -p /data/socle /data/shinra/honeypots && chown -R aetherium:aetherium /data
+RUN mkdir -p /data/shinra/honeypots && chown -R aetherium:aetherium /data
 USER 10001:10001
 WORKDIR /app
 ENV AETHERIUM_BIND=0.0.0.0:8080 \

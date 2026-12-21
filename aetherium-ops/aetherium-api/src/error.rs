@@ -7,6 +7,8 @@ use serde_json::json;
 pub struct ApiError {
     pub status: StatusCode,
     pub message: String,
+    /// Code stable lisible par les clients (ex. `not_configured`).
+    pub code: Option<&'static str>,
 }
 
 impl ApiError {
@@ -14,6 +16,16 @@ impl ApiError {
         Self {
             status,
             message: message.into(),
+            code: None,
+        }
+    }
+
+    /// Intégration optionnelle absente de la configuration : ce n'est pas une
+    /// panne, le client peut l'afficher comme « non configuré ».
+    pub fn not_configured(message: impl Into<String>) -> Self {
+        Self {
+            code: Some("not_configured"),
+            ..Self::new(StatusCode::SERVICE_UNAVAILABLE, message)
         }
     }
 
@@ -52,11 +64,11 @@ impl std::error::Error for ApiError {}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let mut response = (
-            self.status,
-            Json(json!({ "error": { "message": self.message } })),
-        )
-            .into_response();
+        let body = match self.code {
+            Some(code) => json!({ "error": { "message": self.message, "code": code } }),
+            None => json!({ "error": { "message": self.message } }),
+        };
+        let mut response = (self.status, Json(body)).into_response();
         if self.status == StatusCode::UNAUTHORIZED {
             response.headers_mut().insert(
                 axum::http::header::WWW_AUTHENTICATE,

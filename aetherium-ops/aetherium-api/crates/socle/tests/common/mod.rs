@@ -145,31 +145,16 @@ pub struct Harness {
     _dir: tempfile::TempDir,
 }
 
-/// Base de test : SQLite (défaut) ou PostgreSQL si `SOCLE_TEST_POSTGRES_URL`
-/// est défini (CI) — chaque test reçoit alors son propre schéma isolé.
-pub async fn test_store(dir: &std::path::Path) -> Store {
-    match std::env::var("SOCLE_TEST_POSTGRES_URL") {
-        Ok(base) if !base.is_empty() => {
-            let schema = format!("t_{}", uuid::Uuid::new_v4().simple());
-            sqlx::any::install_default_drivers();
-            let admin = sqlx::AnyPool::connect(&base).await.unwrap();
-            sqlx::query(&format!("CREATE SCHEMA {schema}"))
-                .execute(&admin)
-                .await
-                .unwrap();
-            admin.close().await;
-            let sep = if base.contains('?') { '&' } else { '?' };
-            Store::connect(&format!("{base}{sep}options=-c%20search_path%3D{schema}"))
-                .await
-                .unwrap()
-        }
-        _ => {
-            let db = dir.join("socle.db").to_string_lossy().replace('\\', "/");
-            Store::connect(&format!("sqlite:{db}?mode=rwc"))
-                .await
-                .unwrap()
-        }
-    }
+/// Base de test MongoDB (replica set). URL : `AETHERIUM_TEST_MONGODB_URL`,
+/// sinon MongoDB local. Chaque test reçoit sa propre base, supprimée ensuite
+/// par le serveur de CI (ou à la main : bases `socle_test_*`).
+pub async fn test_store(_dir: &std::path::Path) -> Store {
+    let url = std::env::var("AETHERIUM_TEST_MONGODB_URL")
+        .ok()
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| "mongodb://127.0.0.1:27017/?directConnection=true".into());
+    let name = format!("socle_test_{}", uuid::Uuid::new_v4().simple());
+    Store::connect_database(&url, Some(&name)).await.unwrap()
 }
 
 pub async fn harness() -> Harness {

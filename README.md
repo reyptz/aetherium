@@ -12,9 +12,9 @@
 
 [Démarrage rapide](#démarrage-rapide) · [Architecture](#architecture) · [Contribuer](CONTRIBUTING.md) · [Sécurité](SECURITY.md)
 
-<img src="docs/images/console-overview.png" alt="Console Aetherium en mode démo : approbations en attente, déploiements Coolify et état des plans de contrôle" width="900">
+<img src="docs/images/console-overview.png" alt="Console Aetherium connectée à aetherium-api : socle opérationnel, aucune approbation en attente" width="900">
 
-<sub>La console en mode démo (données fictives).</sub>
+<sub>La console au premier lancement, connectée à l’API avec le <code>socle.yaml</code> du dépôt.</sub>
 
 </div>
 
@@ -35,33 +35,39 @@ issues and pull requests in English are welcome.*
 | | Dossier | Langage | En une phrase |
 |---|---|---|---|
 | 🛠️ | [`aetherium-ops/`](aetherium-ops/) | Rust, Terraform, Ansible, Kustomize | **socle**, le plan de contrôle : chaque changement passe par portes → approbation → exécution → vérification → retour arrière, avec un journal d'audit chaîné. Embarque aussi **Shinra** (honeypots, agent eBPF). |
-| 🖥️ | [`aetherium-react/`](aetherium-react/) | React 19 + Vite | La console : vue d'ensemble, workloads, opérations socle, audit, observabilité. Un **mode démo** fonctionne sans backend. |
+| 🖥️ | [`aetherium-react/`](aetherium-react/) | React 19 + Vite | La console : vue d'ensemble, workloads, opérations socle, audit, observabilité, branchée sur l'API. |
 | 🔐 | [`aetherium-crypto/`](aetherium-crypto/) | Python | KEM hybride ML-KEM-1024 + X25519 avec combinateur HKDF-SHA3-512, tests, banc d'attaque et notes de recherche. |
 
 ## Démarrage rapide
 
-### 1. Voir la console en 1 minute (Node.js ≥ 20, aucun backend)
+La console n'affiche que des données réelles : elle a besoin de
+`aetherium-api`, qui lit votre spécification
+[`socle.yaml`](aetherium-ops/socle.yaml) et exécute les opérations.
 
-```bash
-cd aetherium-react
-npm ci
-npm run dev
-```
+### 1. Démarrer l'API
 
-Ouvrez <http://localhost:5173> puis **« Explorer en mode démo »**. Les données
-affichées sont fictives (fichier [`src/demo.js`](aetherium-react/src/demo.js)).
-
-### 2. Lancer la plateforme complète (Docker)
+**Avec Docker** (API + MongoDB + Prometheus + Grafana + Alertmanager) :
 
 ```bash
 cd aetherium-ops
 cp .env.example .env        # compte console admin / admin, local uniquement
-make api-up                 # API + Prometheus + Grafana + Alertmanager
+make api-up
 curl http://127.0.0.1:8080/api/health
 ```
 
-Puis lancez la console contre cette API (`npm run dev` dans `aetherium-react/`)
-et connectez-vous avec `admin` / `admin`.
+**Ou l'API en local** (Rust ≥ 1.88), avec seulement MongoDB dans Docker :
+
+```bash
+cd aetherium-ops
+make mongo-up               # MongoDB 8 en replica set sur 127.0.0.1:27017
+cd aetherium-api
+cp .env.example .env
+cargo run                   # http://127.0.0.1:8080
+```
+
+Toutes les données (socle et Shinra) vivent dans **une seule base MongoDB**,
+en replica set : chaque changement d'état et son événement d'audit sont écrits
+dans la même transaction.
 
 > [!WARNING]
 > Cette configuration est faite pour un poste de développement : port lié à
@@ -69,13 +75,32 @@ et connectez-vous avec `admin` / `admin`.
 > socket Docker monté dans le conteneur pour les honeypots Shinra. Ne l'exposez
 > pas tel quel sur un réseau.
 
-### 3. Développer le backend sans Docker (Rust ≥ 1.88)
+### 2. Ouvrir la console (Node.js ≥ 20.19)
+
+```bash
+cd aetherium-react
+npm ci
+npm run dev
+```
+
+Ouvrez <http://localhost:5173> et connectez-vous avec `admin` / `admin`. Vous
+voyez alors l'état réel de votre plateforme : services et environnements
+déclarés dans `socle.yaml`, opérations, approbations, journal d'audit. Au
+premier lancement, la base est vide ; chaque action passe par le circuit de
+socle (portes, approbation, exécution, vérification).
+
+Pour piloter de vraies cibles, adaptez `socle.yaml` à votre infrastructure
+(clusters, comptes cloud, hôtes RHEL) : voir
+[docs/socle/operations.md](aetherium-ops/docs/socle/operations.md).
+
+### 3. Tester le backend
+
+Les tests d'intégration tournent sur un vrai MongoDB (une base jetable par
+test) :
 
 ```bash
 cd aetherium-ops/aetherium-api
-cp .env.example .env
-cargo run                   # http://127.0.0.1:8080
-cargo test --workspace
+AETHERIUM_TEST_MONGODB_URL="mongodb://127.0.0.1:27017/?directConnection=true" cargo test --workspace
 ```
 
 ### 4. Essayer le KEM (Python ≥ 3.10)
@@ -103,14 +128,15 @@ flowchart LR
     subgraph API["aetherium-api (Rust, un seul point d'entrée)"]
         SOCLE["socle<br/>plan de contrôle"]
         SHINRA["Shinra<br/>honeypots + eBPF"]
-        PROXY["relais<br/>Coolify · Sentry · observabilité"]
+        PROXY["relais<br/>Sentry · observabilité"]
     end
 
     SPEC[("socle.yaml")] --> SOCLE
     SOCLE --> K8S["Kubernetes<br/>Kustomize · Argo CD"]
     SOCLE --> RHEL["VMs RHEL<br/>Ansible"]
     SOCLE --> TF["Terraform<br/>AWS · Azure · GCP · OVHcloud · Scaleway"]
-    SOCLE --> DB[("SQLite / PostgreSQL<br/>audit chaîné")]
+    SOCLE --> DB[("MongoDB<br/>replica set · audit chaîné")]
+    SHINRA --> DB
     PROXY --> OBS["Prometheus · Grafana · Alertmanager"]
     OBS -->|alertes → incidents| SOCLE
 ```
@@ -125,7 +151,7 @@ fenêtres de maintenance. Détails dans
 Projet personnel d'apprentissage, développé en public. À savoir avant de
 l'utiliser :
 
-- **socle** est testé (tests unitaires, intégration SQLite et PostgreSQL en CI)
+- **socle** est testé (tests unitaires, intégration sur MongoDB en CI)
   mais n'a pas d'utilisateur en production.
 - Les stacks **Terraform** sont validées hors ligne (`fmt`, `validate`,
   Checkov) ; aucun compte cloud n'est fourni ni requis pour les tests.

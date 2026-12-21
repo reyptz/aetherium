@@ -1,5 +1,5 @@
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{OriginalUri, Request, State};
 use axum::http::{HeaderValue, Method, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
@@ -16,7 +16,6 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use crate::auth::{
     AuthUser, authenticate_password, bearer_token, issue_token, issue_token_for_user, verify_token,
 };
-use crate::coolify;
 use crate::error::ApiError;
 use crate::oidc;
 use crate::proxy::{self, upstream_json};
@@ -40,47 +39,11 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/v1/overview", get(overview))
         .route("/v1/services", get(services))
-        .route("/v1/coolify/health", get(coolify::health))
-        .route(
-            "/v1/coolify/projects",
-            get(coolify::projects).post(coolify::create_project),
-        )
-        .route(
-            "/v1/coolify/projects/{uuid}",
-            get(coolify::project_by_uuid)
-                .patch(coolify::patch_project)
-                .delete(coolify::delete_project),
-        )
-        .route(
-            "/v1/coolify/servers",
-            get(coolify::servers).post(coolify::create_server),
-        )
-        .route(
-            "/v1/coolify/servers/{uuid}",
-            get(coolify::server_by_uuid)
-                .patch(coolify::patch_server)
-                .delete(coolify::delete_server),
-        )
-        .route("/v1/coolify/applications", get(coolify::applications))
-        .route(
-            "/v1/coolify/applications/{uuid}",
-            get(coolify::application_by_uuid),
-        )
-        .route("/v1/coolify/deployments", get(coolify::deployments))
-        .route(
-            "/v1/coolify/deployments/{uuid}",
-            get(coolify::deployment_by_uuid),
-        )
-        .route(
-            "/v1/coolify/deployments/{uuid}/cancel",
-            post(coolify::cancel_deployment),
-        )
-        .route("/v1/coolify", any(proxy::coolify))
-        .route("/v1/coolify/{*path}", any(proxy::coolify))
-        .route("/v1/socle", any(socle))
-        .route("/v1/socle/{*path}", any(socle))
-        .route("/v1/shinra", any(shinra))
-        .route("/v1/shinra/{*path}", any(shinra))
+        // `nest_service` plutôt qu'une route `{*path}` : un paramètre de chemin
+        // externe serait transmis au routeur interne, dont les extracteurs
+        // `Path` recevraient alors un argument de trop.
+        .nest_service("/v1/socle", engine_service(state.clone(), socle))
+        .nest_service("/v1/shinra", engine_service(state.clone(), shinra))
         .route("/v1/sentry", any(proxy::sentry))
         .route("/v1/sentry/{*path}", any(proxy::sentry))
         .route("/v1/observability/prometheus", any(proxy::prometheus))
@@ -122,6 +85,29 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// Service qui confie la requête à un moteur embarqué (socle, shinra).
+fn engine_service<F, Fut>(
+    state: AppState,
+    handler: F,
+) -> impl tower::Service<
+    Request,
+    Response = Response,
+    Error = std::convert::Infallible,
+    Future = impl Future<Output = Result<Response, std::convert::Infallible>> + Send,
+> + Clone
++ Send
++ 'static
+where
+    F: Fn(State<AppState>, Request) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Response> + Send + 'static,
+{
+    tower::service_fn(move |request: Request| {
+        let state = state.clone();
+        let handler = handler.clone();
+        async move { Ok(handler(State(state), request).await) }
+    })
+}
+
 /// Relais vers le routeur interne d'un moteur embarqué : le chemin externe
 /// `/api/v1/<prefix>/…` est réécrit en `/…` avant d'entrer dans le routeur.
 async fn dispatch_to<S>(router: Router<S>, state: S, prefix: &str, mut request: Request) -> Response
@@ -159,6 +145,11 @@ async fn socle(State(state): State<AppState>, request: Request) -> Response {
         Ok(auth) => auth,
         Err(error) => return error.into_response(),
     };
+    // `nest_service` a retiré le préfixe : le relais attend le chemin complet.
+    let mut request = request;
+    if let Some(OriginalUri(uri)) = request.extensions().get::<OriginalUri>().cloned() {
+        *request.uri_mut() = uri;
+    }
     proxy::socle(State(state), auth, request).await
 }
 
@@ -266,7 +257,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "upstreams": {
             "socle": state.socle.is_some() || state.config.socle_remote.is_some(),
-            "coolify": state.config.coolify.is_some(),
+            "mongodb": state.config.mongodb_url.is_some(),
             "shinra": state.shinra.is_some(),
             "sentry": state.config.sentry.is_some(),
             "prometheus": state.config.prometheus.is_some(),
@@ -286,20 +277,14 @@ async fn overview(
     } else {
         upstream_json(&state, UpstreamKind::Socle, "overview", &[]).await
     };
-    let coolify_applications =
-        upstream_json(&state, UpstreamKind::Coolify, "applications", &[]).await;
-    let coolify_deployments =
-        upstream_json(&state, UpstreamKind::Coolify, "deployments", &[]).await;
-    let coolify_projects = upstream_json(&state, UpstreamKind::Coolify, "projects", &[]).await;
 
     Json(json!({
         "generated_at": Utc::now().to_rfc3339(),
         "socle": wrap(socle_overview),
-        "coolify": {
-            "applications": wrap(coolify_applications),
-            "deployments": wrap(coolify_deployments),
-            "projects": wrap(coolify_projects),
-        }
+        "database": {
+            "engine": "mongodb",
+            "configured": state.config.mongodb_url.is_some(),
+        },
     }))
 }
 
@@ -313,10 +298,6 @@ async fn services(State(state): State<AppState>, _user: AuthUser) -> Json<Value>
             "shinra": {
                 "configured": state.shinra.is_some(),
                 "entrypoint": "/api/v1/shinra"
-            },
-            "coolify": {
-                "configured": state.config.coolify.is_some(),
-                "entrypoint": "/api/v1/coolify"
             },
             "sentry": {
                 "configured": state.config.sentry.is_some(),
@@ -386,5 +367,119 @@ fn wrap(result: Result<Value, String>) -> Value {
     match result {
         Ok(data) => json!({ "ok": true, "data": data }),
         Err(error) => json!({ "ok": false, "error": error }),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::auth::issue_token;
+    use crate::config::{Config, UserConfig};
+    use axum::http::StatusCode;
+
+    /// MongoDB de test (`AETHERIUM_TEST_MONGODB_URL`), une base par test.
+    fn test_mongodb_url() -> String {
+        let base = std::env::var("AETHERIUM_TEST_MONGODB_URL")
+            .ok()
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| "mongodb://127.0.0.1:27017/?directConnection=true".into());
+        let db = format!("api_test_{}", uuid::Uuid::new_v4().simple());
+        match base.split_once("/?") {
+            Some((host, query)) => format!("{host}/{db}?{query}"),
+            None => format!("{}/{db}", base.trim_end_matches('/')),
+        }
+    }
+
+    fn config(data_dir: &std::path::Path) -> Config {
+        Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            jwt_secret: "test-secret".to_string(),
+            jwt_ttl_secs: 60,
+            users: vec![],
+            write_roles: vec!["admin".to_string()],
+            cors_origins: vec![],
+            socle: None,
+            socle_remote: None,
+            sentry: None,
+            prometheus: None,
+            grafana: None,
+            alertmanager: None,
+            mongodb_url: Some(test_mongodb_url()),
+            shinra_data_dir: Some(data_dir.join("honeypots")),
+            web_dist: None,
+            public_url: "http://localhost:8080".to_string(),
+            frontend_url: "http://localhost:5173".to_string(),
+            oidc: None,
+        }
+    }
+
+    async fn app() -> (Router, String) {
+        let dir = std::env::temp_dir().join(format!("aetherium-routes-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = config(&dir);
+        let user = UserConfig {
+            username: "admin".to_string(),
+            password_hash: "x".to_string(),
+            roles: vec!["admin".to_string()],
+        };
+        let (token, _) = issue_token(&config, &user).unwrap();
+        let mut state = AppState::new(config).unwrap();
+        state.init_engines().await;
+        (router(state), token)
+    }
+
+    async fn get(app: &Router, path: &str, token: &str) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn coolify_routes_are_gone() {
+        let (app, token) = app().await;
+        let (status, _) = get(&app, "/api/v1/coolify/applications", &token).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn shinra_persists_to_mongodb() {
+        let (app, token) = app().await;
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/shinra/events")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"pid":42,"uid":0,"comm":"sh","syscall":"execve","target":"/bin/sh","syscall_type":1}"#,
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert!(response.status().is_success(), "{}", response.status());
+        let (status, body) = get(&app, "/api/v1/shinra/events/1", &token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["comm"], "sh");
+        assert_eq!(body["id"], 1);
+    }
+
+    #[tokio::test]
+    async fn embedded_engine_routes_receive_a_single_path_parameter() {
+        let (app, token) = app().await;
+        // Avant correctif : « Wrong number of path arguments for `Path` ».
+        let (status, body) = get(&app, "/api/v1/shinra/honeypots/999", &token).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let (status, _) = get(&app, "/api/v1/shinra/honeypots", &token).await;
+        assert_eq!(status, StatusCode::OK);
     }
 }

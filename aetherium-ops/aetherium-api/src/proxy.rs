@@ -10,17 +10,6 @@ use crate::state::{AppState, UpstreamKind};
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
-pub async fn coolify(State(state): State<AppState>, auth: AuthUser, request: Request) -> Response {
-    forward(
-        &state,
-        &auth,
-        UpstreamKind::Coolify,
-        "/api/v1/coolify",
-        request,
-    )
-    .await
-}
-
 pub async fn socle(State(state): State<AppState>, auth: AuthUser, request: Request) -> Response {
     forward(&state, &auth, UpstreamKind::Socle, "/api/v1/socle", request).await
 }
@@ -152,7 +141,7 @@ async fn forward_inner(
         .map_err(|error| ApiError::bad_request(format!("corps de requête illisible : {error}")))?;
 
     let upstream = state.upstream(kind).ok_or_else(|| {
-        ApiError::service_unavailable(format!("l'API {} n'est pas configurée", kind.label()))
+        ApiError::not_configured(format!("l'API {} n'est pas configurée", kind.label()))
     })?;
 
     let url = upstream_url(upstream, &path, &query);
@@ -353,10 +342,10 @@ mod tests {
 
     #[test]
     fn path_rejects_traversal() {
-        assert!(extract_path("/api/v1/coolify/../secret", "/api/v1/coolify").is_err());
+        assert!(extract_path("/api/v1/sentry/../secret", "/api/v1/sentry").is_err());
         assert_eq!(
-            extract_path("/api/v1/coolify/applications", "/api/v1/coolify").unwrap(),
-            "applications"
+            extract_path("/api/v1/sentry/organizations", "/api/v1/sentry").unwrap(),
+            "organizations"
         );
     }
 }

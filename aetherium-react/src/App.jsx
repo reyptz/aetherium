@@ -29,15 +29,14 @@ function cleanHash() {
 export default function App() {
   const [session, setSession] = useState(() => loadSession())
   const [view, setView] = useState('overview')
-  const [workloadsTab, setWorkloadsTab] = useState('apps')
+  const [workloadsTab, setWorkloadsTab] = useState('socle')
   const [refreshKey, setRefreshKey] = useState(0)
   const [booting, setBooting] = useState(true)
   const [theme, setTheme] = useState(() => localStorage.getItem(THEME_KEY) || 'dark')
   const [paletteOpen, setPaletteOpen] = useState(false)
 
-  const [paletteData, setPaletteData] = useState({ apps: [], environments: [], operations: [] })
+  const [paletteData, setPaletteData] = useState({ environments: [], operations: [] })
   const [socleEnvironments, setSocleEnvironments] = useState([])
-  const [initialApp, setInitialApp] = useState(null)
   const [initialOpId, setInitialOpId] = useState(null)
   const [openNewSocle, setOpenNewSocle] = useState(false)
 
@@ -101,7 +100,7 @@ export default function App() {
 
   // Rafraîchissement automatique du jeton JWT (POST /api/auth/refresh) avant expiration.
   useEffect(() => {
-    if (!session?.token || session.demo || !session.expires_at) return
+    if (!session?.token || !session.expires_at) return
     const msLeft = session.expires_at - Date.now()
     const delay = Math.max(30_000, msLeft - 5 * 60_000)
     if (delay > 24 * 60 * 60 * 1000) return
@@ -121,7 +120,7 @@ export default function App() {
         .catch(() => {})
     }, delay)
     return () => clearTimeout(timer)
-  }, [session?.token, session?.expires_at, session?.demo, session?.user])
+  }, [session?.token, session?.expires_at, session?.user])
 
   useEffect(() => {
     if (!session?.token) return
@@ -140,13 +139,11 @@ export default function App() {
     if (!session?.token || !paletteOpen) return
     let cancelled = false
     Promise.allSettled([
-      api('/v1/coolify/applications', { token: session.token }),
       api('/v1/socle/environments', { token: session.token }),
       api('/v1/socle/operations?limit=20', { token: session.token }),
-    ]).then(([a, e, o]) => {
+    ]).then(([e, o]) => {
       if (cancelled) return
       setPaletteData({
-        apps: a.status === 'fulfilled' ? asArray(a.value) : [],
         environments: e.status === 'fulfilled' ? asArray(e.value) : [],
         operations: o.status === 'fulfilled' ? asArray(o.value) : [],
       })
@@ -163,7 +160,6 @@ export default function App() {
   }, [])
 
   const clearInitials = useCallback(() => {
-    setInitialApp(null)
     setInitialOpId(null)
     setOpenNewSocle(false)
   }, [])
@@ -198,7 +194,6 @@ export default function App() {
   return (
     <Shell
       user={session.user}
-      isDemo={Boolean(session.demo)}
       view={view}
       theme={theme}
       onNavigate={(v) => navigate(v)}
@@ -227,7 +222,6 @@ export default function App() {
             token={token}
             subTab={workloadsTab}
             onSubTabChange={setWorkloadsTab}
-            initialApp={initialApp}
             initialOpId={initialOpId}
             openNewSocle={openNewSocle}
             onClearInitials={clearInitials}
@@ -247,10 +241,8 @@ export default function App() {
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         onRefresh={() => setRefreshKey((v) => v + 1)}
         theme={theme}
-        apps={paletteData.apps}
         environments={paletteData.environments}
         operations={paletteData.operations}
-        onSelectApp={(app) => setInitialApp(app)}
         onNewSocleOp={() => setOpenNewSocle(true)}
         onSelectOp={(opId) => setInitialOpId(opId)}
       />

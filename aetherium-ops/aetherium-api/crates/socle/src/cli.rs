@@ -1,6 +1,6 @@
 //! Interface en ligne de commande. Deux modes, même moteur :
 //! * **distant** (défaut) : client de l'API (`SOCLE_URL`, `SOCLE_TOKEN`) ;
-//! * **local** (`--local`) : moteur embarqué sur une base SQLite, pour les
+//! * **local** (`--local`) : moteur embarqué directement sur MongoDB, pour les
 //!   labs et la CI (les opérations soumises à approbation exigent le serveur).
 
 use std::collections::BTreeSet;
@@ -66,11 +66,11 @@ struct Global {
     /// Spécification de la plateforme.
     #[arg(long, env = "SOCLE_SPEC", default_value = "socle.yaml", global = true)]
     spec: PathBuf,
-    /// Base de données (mode local et serveur).
+    /// Base MongoDB (mode local et serveur), en replica set.
     #[arg(
         long,
         env = "SOCLE_DATABASE_URL",
-        default_value = "sqlite:.socle/socle.db?mode=rwc",
+        default_value = "mongodb://127.0.0.1:27017/aetherium?directConnection=true",
         global = true,
         hide_env_values = true
     )]
@@ -560,18 +560,6 @@ fn load_spec(path: &PathBuf) -> anyhow::Result<Spec> {
 
 async fn local_engine(g: &Global) -> anyhow::Result<Arc<Engine>> {
     let spec = load_spec(&g.spec)?;
-    if let Some(path) = g
-        .database
-        .strip_prefix("sqlite://")
-        .or_else(|| g.database.strip_prefix("sqlite:"))
-        .and_then(|p| p.split('?').next())
-        && let Some(parent) = std::path::Path::new(path)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("création de {}", parent.display()))?;
-    }
     let store = Store::connect(&g.database).await?;
     let runner = Arc::new(ProcessRunner::new(g.repo_root.clone(), None, Vec::new()));
     Ok(Arc::new(Engine::new(
@@ -663,23 +651,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
 
 async fn serve(g: &Global, a: ServeArgs) -> anyhow::Result<()> {
     let spec = load_spec(&g.spec)?;
-    if let Some(path) = g
-        .database
-        .strip_prefix("sqlite://")
-        .or_else(|| g.database.strip_prefix("sqlite:"))
-        .and_then(|p| p.split('?').next())
-        && let Some(parent) = std::path::Path::new(path)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)?;
-    }
     let store = Store::connect(&g.database).await?;
-    if !store.is_postgres() {
-        tracing::warn!(
-            "base SQLite : instance unique. Utilisez PostgreSQL pour la haute disponibilité."
-        );
-    }
     let runner = Arc::new(ProcessRunner::new(
         g.repo_root.clone(),
         a.allowed_programs.clone(),

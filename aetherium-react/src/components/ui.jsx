@@ -53,6 +53,19 @@ export function ErrorBanner({ error, onRetry }) {
   )
 }
 
+export function NoticeBanner({ children }) {
+  if (!children) return null
+  return (
+    <div
+      className="flex items-center gap-2.5 rounded-xl border border-hairline bg-surface-2 px-4 py-3 text-[13px] text-ink-2"
+      role="status"
+    >
+      <Icon name="platform" className="text-[14px] shrink-0" />
+      <span>{children}</span>
+    </div>
+  )
+}
+
 export function SuccessBanner({ message, onDismiss }) {
   if (!message) return null
   return (

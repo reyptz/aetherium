@@ -6,7 +6,7 @@ pub enum Error {
     #[error(transparent)]
     Core(#[from] CoreError),
     #[error("base de données : {0}")]
-    Db(#[from] sqlx::Error),
+    Db(#[from] mongodb::error::Error),
     /// Mise à jour concurrente détectée (verrouillage optimiste).
     #[error("modification concurrente de {0} : réessayez")]
     Stale(String),

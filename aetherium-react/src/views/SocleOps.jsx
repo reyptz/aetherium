@@ -282,16 +282,11 @@ function IncidentsTab({ token, environments }) {
     setBusy(true)
     setErr2('')
     try {
-      if (token === 'demo-token') {
-        const md = await api(`/v1/socle/incidents/${incident.id}/postmortem`, { token })
-        setPostmortem(typeof md === 'string' ? md : JSON.stringify(md, null, 2))
-      } else {
-        const res = await fetch(`${API_BASE}/v1/socle/incidents/${incident.id}/postmortem`, {
-          headers: { Authorization: `Bearer ${token}` },
-        })
-        if (!res.ok) throw new Error(res.statusText || `HTTP ${res.status}`)
-        setPostmortem(await res.text())
-      }
+      const res = await fetch(`${API_BASE}/v1/socle/incidents/${incident.id}/postmortem`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      if (!res.ok) throw new Error(res.statusText || `HTTP ${res.status}`)
+      setPostmortem(await res.text())
     } catch (err) {
       setErr2(err.message)
     } finally {
@@ -742,17 +737,12 @@ function ComplianceTab({ token }) {
             className="btn btn-ghost"
             onClick={async () => {
               try {
-                let text
-                if (token === 'demo-token') {
-                  text = await api(`/v1/socle/compliance?days=${days}&format=md`, { token })
-                } else {
-                  const res = await fetch(`${API_BASE}/v1/socle/compliance?days=${days}&format=md`, {
-                    headers: { Authorization: `Bearer ${token}` },
-                  })
-                  if (!res.ok) throw new Error(res.statusText || `HTTP ${res.status}`)
-                  text = await res.text()
-                }
-                const blob = new Blob([typeof text === 'string' ? text : JSON.stringify(text, null, 2)], { type: 'text/markdown' })
+                const res = await fetch(`${API_BASE}/v1/socle/compliance?days=${days}&format=md`, {
+                  headers: { Authorization: `Bearer ${token}` },
+                })
+                if (!res.ok) throw new Error(res.statusText || `HTTP ${res.status}`)
+                const text = await res.text()
+                const blob = new Blob([text], { type: 'text/markdown' })
                 const url = URL.createObjectURL(blob)
                 const a = document.createElement('a')
                 a.href = url
@@ -1018,10 +1008,10 @@ function GovernanceTab({ token }) {
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
   const [webhookForm, setWebhookForm] = useState({
-    alertname: 'HighLatency',
+    alertname: 'SocleWebhookTest',
     severity: 'warning',
-    environment: 'prod-eu-west',
-    service: 'ledger-core',
+    environment: '',
+    service: '',
     summary: 'Test de webhook Alertmanager depuis la console',
   })
 
@@ -1186,10 +1176,10 @@ function GovernanceTab({ token }) {
               </select>
             </Field>
             <Field label="Environnement">
-              <input value={webhookForm.environment} onChange={(e) => setWebhookForm({ ...webhookForm, environment: e.target.value })} />
+              <input value={webhookForm.environment} onChange={(e) => setWebhookForm({ ...webhookForm, environment: e.target.value })} required />
             </Field>
             <Field label="Service">
-              <input value={webhookForm.service} onChange={(e) => setWebhookForm({ ...webhookForm, service: e.target.value })} />
+              <input value={webhookForm.service} onChange={(e) => setWebhookForm({ ...webhookForm, service: e.target.value })} required />
             </Field>
           </div>
           <Field label="Résumé">

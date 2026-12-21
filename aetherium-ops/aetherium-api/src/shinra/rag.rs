@@ -1,23 +1,48 @@
 //! Moteur RAG minimaliste : embeddings par hachage de features + similarité
-//! cosinus en SQLite (remplace ChromaDB/sentence-transformers du prototype Python).
+//! cosinus sur les vecteurs stockés dans MongoDB (remplace
+//! ChromaDB/sentence-transformers du prototype Python).
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
+use mongodb::Database;
+use mongodb::bson::{Bson, Document, doc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{FromRow, SqlitePool};
+
+use super::store::{VECTORS, coll, find_all, get_string, parse_ts, ts};
 use std::collections::HashMap;
 
 const DIM: usize = 256;
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 struct VectorRow {
     id: String,
-    embedding: String,
+    embedding: Vec<f32>,
     context: String,
     artifact_type: String,
     value: String,
     created_at: DateTime<Utc>,
+}
+
+impl VectorRow {
+    fn from_doc(d: &Document) -> Result<Self> {
+        let embedding = d
+            .get_array("embedding")?
+            .iter()
+            .filter_map(|v| match v {
+                Bson::Double(x) => Some(*x as f32),
+                _ => None,
+            })
+            .collect();
+        Ok(Self {
+            id: get_string(d, "_id")?,
+            embedding,
+            context: get_string(d, "context")?,
+            artifact_type: get_string(d, "artifact_type")?,
+            value: get_string(d, "value")?,
+            created_at: parse_ts(d, "created_at")?,
+        })
+    }
 }
 
 fn tokenize(text: &str) -> Vec<String> {
@@ -62,10 +87,6 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-fn decode(json: &str) -> Option<Vec<f32>> {
-    serde_json::from_str(json).ok()
-}
-
 #[derive(Debug, Deserialize)]
 pub struct AddArtifact {
     pub id: Option<String>,
@@ -106,7 +127,7 @@ pub struct RagStats {
     pub status: String,
 }
 
-pub async fn add_artifact(pool: &SqlitePool, req: &AddArtifact) -> Result<String> {
+pub async fn add_artifact(db: &Database, req: &AddArtifact) -> Result<String> {
     let id = req
         .id
         .clone()
@@ -116,42 +137,41 @@ pub async fn add_artifact(pool: &SqlitePool, req: &AddArtifact) -> Result<String
         .clone()
         .unwrap_or_else(|| format!("{}: {}", req.artifact_type, req.value));
     let text = format!("{} {}", context, req.value);
-    let embedding = serde_json::to_string(&embed(&text))?;
-    sqlx::query(
-        "INSERT OR REPLACE INTO vectors_rag (id, embedding, context, artifact_type, value, similarity_threshold, created_at)
-         VALUES (?, ?, ?, ?, ?, 0.8, ?)",
-    )
-    .bind(&id)
-    .bind(&embedding)
-    .bind(&context)
-    .bind(&req.artifact_type)
-    .bind(&req.value)
-    .bind(Utc::now().to_rfc3339())
-    .execute(pool)
-    .await?;
+    let embedding: Vec<f64> = embed(&text).into_iter().map(f64::from).collect();
+    coll(db, VECTORS)
+        .replace_one(
+            doc! { "_id": &id },
+            doc! {
+                "_id": &id,
+                "embedding": embedding,
+                "context": &context,
+                "artifact_type": &req.artifact_type,
+                "value": &req.value,
+                "similarity_threshold": 0.8,
+                "created_at": ts(&Utc::now()),
+            },
+        )
+        .upsert(true)
+        .await?;
     Ok(id)
 }
 
-pub async fn query_similar(pool: &SqlitePool, req: &QueryRequest) -> Result<Vec<Value>> {
+pub async fn query_similar(db: &Database, req: &QueryRequest) -> Result<Vec<Value>> {
     let n = req.n_results.unwrap_or(5).clamp(1, 100);
     let min_sim = req.min_similarity.unwrap_or(0.0);
     let q = embed(&req.query);
-    let rows: Vec<VectorRow> = match &req.artifact_type {
-        Some(t) => {
-            sqlx::query_as("SELECT * FROM vectors_rag WHERE artifact_type = ?")
-                .bind(t)
-                .fetch_all(pool)
-                .await?
-        }
-        None => {
-            sqlx::query_as("SELECT * FROM vectors_rag")
-                .fetch_all(pool)
-                .await?
-        }
+    let filter = match &req.artifact_type {
+        Some(t) => doc! { "artifact_type": t },
+        None => doc! {},
     };
+    let rows = find_all(db, VECTORS, filter, doc! { "_id": 1 }, None)
+        .await?
+        .iter()
+        .map(VectorRow::from_doc)
+        .collect::<Result<Vec<_>>>()?;
     let mut scored: Vec<(f32, &VectorRow)> = rows
         .iter()
-        .filter_map(|r| decode(&r.embedding).map(|e| (cosine(&q, &e), r)))
+        .map(|r| (cosine(&q, &r.embedding), r))
         .filter(|(s, _)| *s >= min_sim as f32)
         .collect();
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -173,7 +193,7 @@ pub async fn query_similar(pool: &SqlitePool, req: &QueryRequest) -> Result<Vec<
 }
 
 pub async fn correlate_artifact(
-    pool: &SqlitePool,
+    db: &Database,
     value: &str,
     artifact_type: Option<&str>,
 ) -> Result<Vec<Value>> {
@@ -183,7 +203,7 @@ pub async fn correlate_artifact(
         artifact_type: artifact_type.map(str::to_string),
         min_similarity: Some(0.5),
     };
-    let results = query_similar(pool, &req).await?;
+    let results = query_similar(db, &req).await?;
     // Les artefacts « corrélés » sont ceux du même type ou à forte similarité.
     req.artifact_type = None;
     let _ = req;
@@ -302,19 +322,27 @@ pub fn analyze_artifact_pattern(artifact_value: &str, artifact_type: &str) -> Va
     })
 }
 
-pub async fn stats(pool: &SqlitePool) -> Result<RagStats> {
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vectors_rag")
-        .fetch_one(pool)
+pub async fn stats(db: &Database) -> Result<RagStats> {
+    let vectors = coll(db, VECTORS);
+    let total = i64::try_from(vectors.count_documents(doc! {}).await?).unwrap_or(i64::MAX);
+    let mut types: Vec<String> = vectors
+        .distinct("artifact_type", doc! {})
+        .await?
+        .into_iter()
+        .filter_map(|b| b.as_str().map(str::to_string))
+        .collect();
+    types.sort();
+    let mut cursor = vectors
+        .aggregate([
+            doc! { "$group": { "_id": Bson::Null, "avg": { "$avg": "$similarity_threshold" } } },
+        ])
         .await?;
-    let types: Vec<String> =
-        sqlx::query_scalar("SELECT DISTINCT artifact_type FROM vectors_rag ORDER BY artifact_type")
-            .fetch_all(pool)
-            .await?;
-    let avg: f64 = sqlx::query_scalar(
-        "SELECT CAST(COALESCE(AVG(similarity_threshold), 0) AS REAL) FROM vectors_rag",
-    )
-    .fetch_one(pool)
-    .await?;
+    let avg = if cursor.advance().await? {
+        let d: Document = cursor.deserialize_current()?;
+        d.get_f64("avg").unwrap_or(0.0)
+    } else {
+        0.0
+    };
     Ok(RagStats {
         total_vectors: total,
         artifact_types: types,
@@ -324,17 +352,11 @@ pub async fn stats(pool: &SqlitePool) -> Result<RagStats> {
     })
 }
 
-pub async fn delete_artifact(pool: &SqlitePool, id: &str) -> Result<bool> {
-    let res = sqlx::query("DELETE FROM vectors_rag WHERE id = ?")
-        .bind(id)
-        .execute(pool)
-        .await?;
-    Ok(res.rows_affected() > 0)
+pub async fn delete_artifact(db: &Database, id: &str) -> Result<bool> {
+    let res = coll(db, VECTORS).delete_one(doc! { "_id": id }).await?;
+    Ok(res.deleted_count > 0)
 }
 
-pub async fn clear(pool: &SqlitePool) -> Result<u64> {
-    Ok(sqlx::query("DELETE FROM vectors_rag")
-        .execute(pool)
-        .await?
-        .rows_affected())
+pub async fn clear(db: &Database) -> Result<u64> {
+    Ok(coll(db, VECTORS).delete_many(doc! {}).await?.deleted_count)
 }
