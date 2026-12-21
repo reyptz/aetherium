@@ -2,7 +2,7 @@
 
 # -- Required -----------------------------------------------------------------
 pqcrypto>=1.0.0               # ML-KEM-1024 (FIPS 203, Level 5)
-cryptography>=42.0.0          # X25519 (RFC 7748)
+cryptography>=51.0.1          # X25519 (RFC 7748)
 
 # Without pqcrypto, kem.py refuses to start. For tests only, the insecure
 # stub can be enabled with AETHERIUM_ALLOW_STUB=1.
