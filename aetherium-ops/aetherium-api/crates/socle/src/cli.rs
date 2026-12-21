@@ -333,7 +333,7 @@ enum BackupCmd {
         policy: String,
         #[arg(long)]
         snapshot: Option<String>,
-        /// Instant cible RFC 3339 (PostgreSQL / commandes fournisseur).
+        /// Instant cible RFC 3339 (MongoDB / commandes fournisseur).
         #[arg(long)]
         at: Option<String>,
         /// Restauration en place (écrase l'existant).

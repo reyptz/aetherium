@@ -19,9 +19,10 @@ resource "aws_dms_replication_instance" "main" {
 }
 
 resource "aws_dms_replication_subnet_group" "main" {
-  count                       = var.enable_dms ? 1 : 0
-  replication_subnet_group_id = "${var.project_name}-dms-subnet-${var.environment}"
-  subnet_ids                  = aws_subnet.private[*].id
+  count                                = var.enable_dms ? 1 : 0
+  replication_subnet_group_id          = "${var.project_name}-dms-subnet-${var.environment}"
+  replication_subnet_group_description = "Sous-reseaux prives de l'instance de replication DMS"
+  subnet_ids                           = aws_subnet.private[*].id
 
   tags = {
     Name = "${var.project_name}-dms-subnet"
@@ -45,10 +46,11 @@ resource "aws_dms_endpoint" "target" {
   count         = var.enable_dms ? 1 : 0
   endpoint_id   = "${var.project_name}-target-${var.environment}"
   endpoint_type = "target"
-  engine_name   = "postgres"
+  engine_name   = "docdb"
   username      = "dbadmin"
   password      = local.db_password
-  server_name   = aws_rds_cluster.aurora.endpoint
-  port          = 5432
-  database_name = "auroradb"
+  server_name   = aws_docdb_cluster.main.endpoint
+  port          = 27017
+  database_name = "erp"
+  ssl_mode      = "require"
 }

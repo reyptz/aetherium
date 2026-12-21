@@ -43,14 +43,14 @@ spec:
       ports:
         - protocol: UDP
           port: 53
-    # Autorise la base de données ERP (exemple : PostgreSQL dans le namespace erp-data)
+    # Autorise la base de données ERP (exemple : MongoDB dans le namespace erp-data)
     - to:
         - namespaceSelector:
             matchLabels:
               app: erp-data
       ports:
         - protocol: TCP
-          port: 5432
+          port: 27017
     # Autorise les endpoints de l'API IA (exemple : service externe via Egress)
     - to:
         - namespaceSelector:

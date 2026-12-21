@@ -96,7 +96,7 @@ variable "redis_auth_token" {
 }
 
 variable "db_password" {
-  description = "Mot de passe admin pour RDS/Aurora (laisser vide pour générer un mot de passe aléatoire)"
+  description = "Mot de passe admin pour DocumentDB (laisser vide pour générer un mot de passe aléatoire)"
   type        = string
   sensitive   = true
   default     = ""

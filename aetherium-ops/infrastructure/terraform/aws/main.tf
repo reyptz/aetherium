@@ -287,9 +287,9 @@ resource "aws_security_group" "app" {
   }
 
   egress {
-    description = "PostgreSQL vers la couche donnees"
-    from_port   = 5432
-    to_port     = 5432
+    description = "MongoDB (DocumentDB) vers la couche donnees"
+    from_port   = 27017
+    to_port     = 27017
     protocol    = "tcp"
     cidr_blocks = [var.vpc_cidr]
   }
@@ -321,9 +321,9 @@ resource "aws_security_group" "internal" {
   }
 
   ingress {
-    description     = "PostgreSQL depuis les serveurs applicatifs"
-    from_port       = 5432
-    to_port         = 5432
+    description     = "MongoDB (DocumentDB) depuis les serveurs applicatifs"
+    from_port       = 27017
+    to_port         = 27017
     protocol        = "tcp"
     security_groups = [aws_security_group.app.id]
   }
@@ -596,7 +596,7 @@ resource "aws_s3_bucket_policy" "backups_tls_only" {
 }
 
 # ---------------------------------------------------------------------------
-# Chiffrement commun (KMS CMK) : logs, DynamoDB, RDS/Aurora, Redis, bucket Config
+# Chiffrement commun (KMS CMK) : logs, DynamoDB, DocumentDB, Redis, bucket Config
 # ---------------------------------------------------------------------------
 resource "aws_kms_key" "platform" {
   description             = "CMK ${var.project_name} (logs, bases de donnees, cache, Config)"

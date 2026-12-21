@@ -100,7 +100,7 @@ resource "aws_lambda_function" "health_check" {
     aws_iam_role_policy.lambda_dlq,
   ]
 
-  filename        = data.archive_file.lambda_health_check.output_path
+  filename         = data.archive_file.lambda_health_check.output_path
   source_code_hash = data.archive_file.lambda_health_check.output_base64sha256
 
   environment {
@@ -151,7 +151,7 @@ resource "aws_apigatewayv2_route" "health_route" {
   route_key = "GET /health"
   # Acces authentifie (SigV4) : aucune route publique anonyme.
   authorization_type = "AWS_IAM"
-  target    = "integrations/${aws_apigatewayv2_integration.lambda_integration.id}"
+  target             = "integrations/${aws_apigatewayv2_integration.lambda_integration.id}"
 }
 
 resource "aws_apigatewayv2_stage" "default" {

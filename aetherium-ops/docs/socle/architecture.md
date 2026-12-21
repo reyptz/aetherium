@@ -49,7 +49,7 @@ flowchart LR
   GIT --> ARGO[Argo CD / Rollouts : EKS, AKS, GKE…]
   WRK -->|playbooks| ANS[Ansible : VMs RHEL]
   WRK -->|plan / apply| TF[Terraform / OpenTofu : clouds]
-  WRK -->|restic, pgBackRest, Velero| BK[(Stockage objet multi-fournisseurs)]
+  WRK -->|restic, PBM, Velero| BK[(Stockage objet multi-fournisseurs)]
   WRK -->|PromQL| PROM[Prometheus]
 ```
 
@@ -99,10 +99,10 @@ stateDiagram-v2
 | Avant | Après |
 |---|---|
 | EC2 RHEL + ECS + EKS créés pour la même application | EKS (Kubernetes) + EC2 RHEL ; ECS supprimé |
-| RDS PostgreSQL **et** Aurora | Aurora PostgreSQL seul (PITR, multi-AZ) |
+| RDS PostgreSQL **et** Aurora | Une seule base MongoDB : Amazon DocumentDB (PITR, multi-AZ) |
 | Manifests bruts + chart Helm + Kustomize (3 noms) | Kustomize base/overlays GitOps, HPA intégré à la base |
 | GitHub Actions + GitLab CI identiques | GitHub Actions, logique métier dans socle |
-| `backup_rotate.sh`, `managed_backup.sh`, scripts deploy/rollback/health-check de Shinra | Politiques de sauvegarde socle (restic, pgBackRest, Velero) avec RPO/RTO et exercices |
+| `backup_rotate.sh`, `managed_backup.sh`, scripts deploy/rollback/health-check de Shinra | Politiques de sauvegarde socle (restic, Percona Backup for MongoDB, Velero) avec RPO/RTO et exercices |
 | `hardening.yml` + `cis_benchmark.yml` + `cis_audit.sh` | Playbooks Ansible ; l'audit = mode contrôle (runbook `audit-cis-rhel`) |
 | Kyverno + Gatekeeper (mêmes règles) | Kyverno seul (règles Gatekeeper portées) |
 | ESO + Vault Agent Injector | External Secrets Operator, backend AWS Secrets Manager ou Vault |
@@ -161,8 +161,8 @@ stateDiagram-v2
 
 - Les zones d'accueil Azure, GCP, OVHcloud et Scaleway sont en place ; leur
   analyse Checkov reste non bloquante jusqu'au traitement des premiers écarts.
-- L'exercice Aurora contrôle la connectivité du clone, pas encore une requête
-  applicative.
+- L'exercice DocumentDB contrôle la connectivité du clone, pas encore une
+  requête applicative.
 - L'agent eBPF Shinra (privilèges noyau) reste à empaqueter en service système.
 - Agents d'exécution déportés (sites sans accès entrant) : non nécessaires à
   l'échelle ETI, prévus si le besoin apparaît.

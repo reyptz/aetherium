@@ -1,116 +1,169 @@
 ---
-# PostgreSQL autogéré : sauvegardes pgBackRest et restauration à un instant
-# donné (PITR), pilotées par socle (politiques `postgres` de socle.yaml).
-# L'archivage continu des WAL (archive_command = pgbackrest archive-push)
-# garantit un RPO de l'ordre de la minute ; socle planifie les sauvegardes
-# incrémentales, vérifie l'archivage et mesure le RTO lors des exercices.
+# MongoDB autogéré (replica set) : sauvegardes et restauration à un instant
+# donné avec Percona Backup for MongoDB (PBM), pilotées par socle (politiques
+# `mongodb` de socle.yaml). La capture continue de l'oplog (pitr.enabled)
+# garantit un RPO de l'ordre de la minute ; socle planifie les sauvegardes,
+# vérifie que la capture tourne et mesure le RTO lors des exercices.
 #
-# Actions (socle_pgbackrest_action) :
-#   backup  : contrôle de l'archivage + sauvegarde incrémentale (complète si aucune)
-#   restore : restauration en place (--delta), éventuellement à socle_point_in_time
-#   drill   : restauration dans un répertoire jetable, démarrage d'une instance
-#             temporaire sur un port dédié, requête de contrôle, nettoyage
-- name: "pgBackRest {{ socle_pgbackrest_action }} — {{ socle_stanza }} ({{ socle_environment }})"
+# Actions (socle_mongodb_action) :
+#   backup  : contrôle du replica set et de la capture d'oplog, sauvegarde,
+#             purge selon la rétention
+#   restore : restauration en place, éventuellement à socle_point_in_time
+#             (capture suspendue pendant l'opération, nouvelle sauvegarde
+#             de base ensuite, exigée par PBM pour reprendre le PITR)
+#   drill   : sur un cluster d'exercice jetable qui lit le même stockage PBM :
+#             resynchronisation, restauration de la dernière sauvegarde,
+#             contrôle du statut, rien n'est touché en production
+#
+# Secret : jamais transmis par socle. L'URI de connexion de PBM (utilisateur
+# dédié, rôles backup/restore) est provisionnée sur l'hôte, 0600 root :
+#   /etc/socle/pbm.uri
+- name: "PBM {{ socle_mongodb_action }} — {{ socle_replica_set }} ({{ socle_environment }})"
   hosts: all
   become: true
   vars:
-    pg_service: postgresql
-    pg_bin: /usr/bin
-    drill_dir: /var/lib/socle/drill/pgdata
-    drill_port: 5499
+    pbm_uri_file: /etc/socle/pbm.uri
+    socle_retention: {}
+    # Horizon de rétention en jours, déduit de la politique GFS de socle.
+    retention_days: >-
+      {{ [socle_retention.daily | default(0),
+          (socle_retention.weekly | default(0)) * 7,
+          (socle_retention.monthly | default(0)) * 31,
+          (socle_retention.yearly | default(0)) * 366, 1] | max }}
 
+  # PBM agit sur le replica set entier : chaque tâche ne tourne qu'une fois.
   pre_tasks:
     - name: Refuser une exécution sans ciblage explicite (--limit)
+      run_once: true
       ansible.builtin.assert:
         that:
           - ansible_limit is defined
-          - socle_pgbackrest_action in ['backup', 'restore', 'drill']
-          - socle_stanza is match('^[a-z][a-z0-9-]*$')
+          - socle_mongodb_action in ['backup', 'restore', 'drill']
+          - socle_replica_set is match('^[a-z][a-z0-9-]*$')
         fail_msg: "paramètres socle invalides"
+
+    - name: Lire l'URI de connexion PBM
+      run_once: true
+      ansible.builtin.slurp:
+        src: "{{ pbm_uri_file }}"
+      register: pbm_uri_raw
+      no_log: true
+
+    - name: Préparer l'environnement PBM
+      run_once: true
+      ansible.builtin.set_fact:
+        pbm_env:
+          PBM_MONGODB_URI: "{{ pbm_uri_raw.content | b64decode | trim }}"
+      no_log: true
+
+    - name: État de PBM et du cluster
+      run_once: true
+      ansible.builtin.command:
+        argv: [pbm, status, --out=json]
+      environment: "{{ pbm_env }}"
+      register: pbm_status_raw
+      changed_when: false
+
+    - name: Retenir l'état
+      run_once: true
+      ansible.builtin.set_fact:
+        pbm_status: "{{ pbm_status_raw.stdout | from_json }}"
+        cluster_rs: "{{ (pbm_status_raw.stdout | from_json).cluster | map(attribute='rs') | list }}"
+
+    - name: Ne jamais agir sur le mauvais cluster
+      run_once: true
+      when: socle_mongodb_action in ['backup', 'restore']
+      ansible.builtin.assert:
+        that: socle_replica_set in cluster_rs
+        fail_msg: "replica set {{ socle_replica_set }} absent de ce cluster ({{ cluster_rs | join(', ') }})"
 
   tasks:
     - name: Sauvegarde
-      when: socle_pgbackrest_action == 'backup'
-      become_user: postgres
+      run_once: true
+      when: socle_mongodb_action == 'backup'
+      environment: "{{ pbm_env }}"
       block:
-        - name: Vérifier l'archivage des WAL et le dépôt
-          ansible.builtin.command:
-            argv: [pgbackrest, "--stanza={{ socle_stanza }}", check]
-          changed_when: false
+        - name: La capture continue de l'oplog doit tourner (RPO)
+          ansible.builtin.assert:
+            that: pbm_status.pitr.run | default(false) | bool
+            fail_msg: "capture PITR arrêtée : activez pitr.enabled dans la configuration PBM"
 
-        - name: Sauvegarde incrémentale (complète automatiquement si nécessaire)
+        - name: Sauvegarde du replica set
           ansible.builtin.command:
-            argv: [pgbackrest, "--stanza={{ socle_stanza }}", --type=incr, backup]
+            argv: [pbm, backup, --wait]
+
+        - name: Purger les sauvegardes hors rétention
+          ansible.builtin.command:
+            argv: [pbm, cleanup, "--older-than={{ retention_days }}d", --yes]
 
     - name: Restauration en place
-      when: socle_pgbackrest_action == 'restore'
+      run_once: true
+      when: socle_mongodb_action == 'restore'
+      environment: "{{ pbm_env }}"
       block:
-        - name: Arrêter PostgreSQL
-          ansible.builtin.systemd_service:
-            name: "{{ pg_service }}"
-            state: stopped
+        - name: Dernière sauvegarde terminée
+          ansible.builtin.command:
+            argv: [pbm, list, --out=json]
+          register: pbm_list
+          changed_when: false
+          when: socle_point_in_time | default(none) is none
 
-        - name: Restaurer (delta, éventuellement à un instant donné)
-          become_user: postgres
+        - name: Suspendre la capture d'oplog (exigé par PBM pendant une restauration)
+          ansible.builtin.command:
+            argv: [pbm, config, --set, pitr.enabled=false]
+
+        - name: Restaurer (instant donné, ou dernière sauvegarde)
+          vars:
+            latest: "{{ (pbm_list.stdout | from_json).snapshots | selectattr('status', 'equalto', 'done') | map(attribute='name') | list | last }}"
           ansible.builtin.command:
             argv: >-
-              {{ ['pgbackrest', '--stanza=' ~ socle_stanza, '--delta']
-                 + (['--type=time', '--target=' ~ socle_point_in_time, '--target-action=promote']
-                    if socle_point_in_time | default(none) else [])
-                 + ['restore'] }}
+              {{ ['pbm', 'restore', '--wait']
+                 + (['--time=' ~ (socle_point_in_time | regex_replace('(\\.\\d+)?(Z|\\+00:00)$', ''))]
+                    if socle_point_in_time | default(none) else [latest]) }}
 
-        - name: Redémarrer PostgreSQL
-          ansible.builtin.systemd_service:
-            name: "{{ pg_service }}"
-            state: started
-
-        - name: Attendre que l'instance accepte les connexions
-          become_user: postgres
+        - name: Nouvelle sauvegarde de base (point de départ du PITR)
           ansible.builtin.command:
-            argv: ["{{ pg_bin }}/pg_isready", --timeout=5]
-          register: ready
-          retries: 60
-          delay: 5
-          until: ready.rc == 0
-          changed_when: false
-
-    - name: Exercice de restauration
-      when: socle_pgbackrest_action == 'drill'
-      become_user: postgres
-      block:
-        - name: Préparer un répertoire jetable
-          ansible.builtin.file:
-            path: "{{ drill_dir }}"
-            state: directory
-            mode: "0700"
-
-        - name: Restaurer la dernière sauvegarde dans le répertoire jetable
-          ansible.builtin.command:
-            argv: [pgbackrest, "--stanza={{ socle_stanza }}", "--pg1-path={{ drill_dir }}", --delta, --archive-mode=off, restore]
-
-        - name: Démarrer une instance temporaire isolée
-          ansible.builtin.command:
-            argv: ["{{ pg_bin }}/pg_ctl", -D, "{{ drill_dir }}", -o, "-p {{ drill_port }} -c listen_addresses=''", -w, -t, "600", start]
-
-        - name: Requête de contrôle
-          ansible.builtin.command:
-            argv: ["{{ pg_bin }}/psql", -p, "{{ drill_port }}", -h, /var/run/postgresql, -At, -c, "SELECT count(*) FROM pg_database"]
-          register: probe
-          changed_when: false
-
-        - name: La base restaurée doit répondre
-          ansible.builtin.assert:
-            that: probe.stdout | int > 0
+            argv: [pbm, backup, --wait]
       always:
-        - name: Arrêter l'instance temporaire
-          become_user: postgres
+        - name: Réactiver la capture d'oplog
           ansible.builtin.command:
-            argv: ["{{ pg_bin }}/pg_ctl", -D, "{{ drill_dir }}", -m, fast, stop]
-          failed_when: false
-          when: socle_pgbackrest_action == 'drill'
+            argv: [pbm, config, --set, pitr.enabled=true]
+          environment: "{{ pbm_env }}"
+          when: socle_mongodb_action == 'restore'
 
-        - name: Supprimer les données de l'exercice
-          ansible.builtin.file:
-            path: "{{ drill_dir }}"
-            state: absent
-          when: socle_pgbackrest_action == 'drill'
+    - name: Exercice de restauration (cluster jetable)
+      run_once: true
+      when: socle_mongodb_action == 'drill'
+      environment: "{{ pbm_env }}"
+      block:
+        - name: Relire les sauvegardes du stockage partagé
+          ansible.builtin.command:
+            argv: [pbm, config, --force-resync, --wait]
+
+        - name: Sauvegardes disponibles
+          ansible.builtin.command:
+            argv: [pbm, list, --out=json]
+          register: pbm_list
+          changed_when: false
+
+        - name: Restaurer la dernière sauvegarde (noms de replica set remappés)
+          vars:
+            latest: "{{ (pbm_list.stdout | from_json).snapshots | selectattr('status', 'equalto', 'done') | map(attribute='name') | list | last }}"
+          ansible.builtin.command:
+            argv: >-
+              {{ ['pbm', 'restore', latest, '--wait']
+                 + (['--replset-remapping=' ~ cluster_rs[0] ~ '=' ~ socle_replica_set]
+                    if cluster_rs[0] != socle_replica_set else []) }}
+
+        - name: Statut de la restauration
+          ansible.builtin.command:
+            argv: [pbm, list, --restore, --out=json]
+          register: restores
+          changed_when: false
+
+        - name: La restauration doit être terminée sans erreur
+          vars:
+            last_restore: "{{ (restores.stdout | from_json) | last }}"
+          ansible.builtin.assert:
+            that: last_restore.status == 'done'
+            fail_msg: "restauration d'exercice en échec : {{ last_restore.error | default(last_restore.status) }}"

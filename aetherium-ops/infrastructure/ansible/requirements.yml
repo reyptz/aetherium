@@ -4,4 +4,3 @@ collections:
   - name: community.general   # lvg, lvol, nmcli, parted, filesystem
   - name: ansible.posix       # selinux, firewalld, acl, mount
   - name: containers.podman   # podman_image, podman_container
-  - name: amazon.aws          # rds_cluster, rds_instance (exercice Aurora)

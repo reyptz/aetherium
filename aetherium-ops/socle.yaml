@@ -24,7 +24,7 @@ platform:
 # s'y rattachent ; ajouter un cloud = déclarer ses cibles/stacks, pas de code.
 # -----------------------------------------------------------------------------
 providers:
-  aws-paris:      { kind: aws, region: eu-west-3, description: "Production principale (EKS, RHEL EC2, Aurora)" }
+  aws-paris:      { kind: aws, region: eu-west-3, description: "Production principale (EKS, RHEL EC2, DocumentDB)" }
   azure-fr:       { kind: azure, region: francecentral, description: "Reprise d'activité (AKS)" }
   gcp-paris:      { kind: gcp, region: europe-west9, description: "Analytique et environnements éphémères (GKE)" }
   ovh-gra:        { kind: ovh, region: GRA, description: "Copies de sauvegarde souveraines (Object Storage)" }
@@ -181,8 +181,11 @@ services:
 # -----------------------------------------------------------------------------
 # Sauvegardes — objectif RPO 15 min / RTO 1 h en production.
 # socle pilote les VMs et Kubernetes, surveille le RPO de chaque politique et
-# mesure le RTO par des exercices hebdomadaires. Aurora : PITR natif contrôlé
-# toutes les 15 min, rétention quotidienne par AWS Backup (35 j).
+# mesure le RTO par des exercices hebdomadaires. Base MongoDB de l'ERP sur
+# Amazon DocumentDB : PITR natif contrôlé toutes les 15 min, rétention
+# quotidienne par AWS Backup (35 j). Un MongoDB autogéré se déclare avec
+# `source: { kind: mongodb, target: <vm>, replica_set: <nom> }` (Percona
+# Backup for MongoDB) et un `drill.target` distinct de la production.
 # -----------------------------------------------------------------------------
 backups:
   rhel-files:
@@ -211,13 +214,13 @@ backups:
     rto: 1h
     retention: { daily: 7, weekly: 4 }
     drill: { every: 7d }
-  aurora-erp:
+  docdb-erp:
     environment: prod
-    description: Aurora PostgreSQL — fraîcheur du PITR vérifiée toutes les 15 min (RPO réel), clone PITR hebdomadaire mesuré (RTO)
+    description: DocumentDB (MongoDB) — fraîcheur du PITR vérifiée toutes les 15 min (RPO réel), restauration PITR hebdomadaire mesurée (RTO)
     source:
       kind: command
-      backup: [ansible-playbook, "--inventory=localhost,", --connection=local, "--extra-vars=socle_rds_action=check socle_operation={operation} rpo_seconds=900", infrastructure/ansible/playbooks/aurora_pitr.yml]
-      drill: [ansible-playbook, "--inventory=localhost,", --connection=local, "--extra-vars=socle_rds_action=drill socle_operation={operation}", infrastructure/ansible/playbooks/aurora_pitr.yml]
+      backup: [ansible-playbook, "--inventory=localhost,", --connection=local, "--extra-vars=socle_docdb_action=check socle_operation={operation} rpo_seconds=900", infrastructure/ansible/playbooks/docdb_pitr.yml]
+      drill: [ansible-playbook, "--inventory=localhost,", --connection=local, "--extra-vars=socle_docdb_action=drill socle_operation={operation}", infrastructure/ansible/playbooks/docdb_pitr.yml]
       timeout: 2h
     every: 15m
     rpo: 15m

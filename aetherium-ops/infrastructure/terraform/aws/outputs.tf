@@ -33,9 +33,9 @@ output "cloudwatch_log_group" {
   value       = aws_cloudwatch_log_group.app_logs.name
 }
 
-output "aurora_cluster_endpoint" {
-  description = "Endpoint de l'ecrivain Aurora"
-  value       = aws_rds_cluster.aurora.endpoint
+output "docdb_cluster_endpoint" {
+  description = "Endpoint de l'ecrivain DocumentDB (MongoDB, TLS obligatoire)"
+  value       = aws_docdb_cluster.main.endpoint
 }
 
 output "dynamodb_table_name" {

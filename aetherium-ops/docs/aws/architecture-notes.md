@@ -35,7 +35,7 @@ Activation manuelle depuis la console AWS :
 
 ## Migration
 
-- Stratégie 6R : réhéberger (MGN), replatformer (bases vers Aurora via DMS,
+- Stratégie 6R : réhéberger (MGN), replatformer (bases vers DocumentDB via DMS,
   `enable_dms`), refactoriser (monolithe vers microservices sur EKS),
   racheter (SaaS), conserver, retirer.
 - Snow Family pour les transferts physiques : Snowcone (8 To, edge),

@@ -544,7 +544,7 @@ async function viewBackups() {
     } catch (e) { toast(e.message, true); }
   };
   const min = (s) => (s == null ? '—' : `${Math.round(s / 60)} min`);
-  return h('div', {}, pageHead('Sauvegardes', 'Un seul modèle de politique (restic, pgBackRest, Velero, commandes fournisseur), RPO surveillé, exercices de restauration mesurés contre le RTO.'),
+  return h('div', {}, pageHead('Sauvegardes', 'Un seul modèle de politique (restic, Percona Backup for MongoDB, Velero, commandes fournisseur), RPO surveillé, exercices de restauration mesurés contre le RTO.'),
     card(null, tableOf(['Politique', 'Env.', 'Source', 'RPO', 'Dernière réussite', 'RPO', 'Exercice', 'RTO', 'Actions'], list.map((b) => [b.policy, [
       h('strong', {}, b.policy), b.environment, b.source, min(b.rpo_secs), ago(b.last_success),
       b.rpo_compliant ? h('span', { class: 'pill ok' }, 'tenu') : h('span', { class: 'pill bad' }, 'dépassé'),

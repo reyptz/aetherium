@@ -25,7 +25,7 @@ Ce document formalise l'application des capacités Cloud, DevOps et RHEL requise
 | Gestion des secrets (ESO / Vault) | `gitops/cluster/secrets/` | Terminé |
 | Observabilité centralisée | `observability/` | Terminé |
 | SLI / SLO / Error Budgets | `docs/sre/` + vérification SLO post-déploiement (socle) | Terminé |
-| Sauvegardes RPO 15 min / RTO 1 h, exercices | `socle.yaml` (backups), playbooks restic/pgBackRest | Terminé |
+| Sauvegardes RPO 15 min / RTO 1 h, exercices | `socle.yaml` (backups), playbooks restic/PBM (MongoDB) | Terminé |
 | Incidents, maintenance, conformité ISO 27001 / SOC 2 | `socle` | Terminé |
 
 ## Phases d'implémentation
@@ -69,7 +69,7 @@ Ce document formalise l'application des capacités Cloud, DevOps et RHEL requise
 
 ### Phase 7 — Suites
 - [x] Zones d'accueil Terraform Azure, GCP, OVHcloud, Scaleway, déclarées dans `socle.yaml` et validées en CI.
-- [x] Exercice de restauration Aurora automatisé (clone PITR mesuré) et contrôle continu du RPO.
+- [x] Exercice de restauration DocumentDB automatisé (restauration PITR mesurée) et contrôle continu du RPO.
 - [x] Image Shinra testée, signée et déployée par socle (`shinra-engine`), scripts ad hoc retirés.
 - [ ] Checkov bloquant sur les nouvelles zones d'accueil ; agent eBPF Shinra en unité systemd.
 

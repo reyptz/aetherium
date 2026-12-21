@@ -3,7 +3,8 @@ use chrono::Utc;
 use super::*;
 use crate::operation::{FileEdit, StepAction};
 use crate::release::{Evidence, Release};
-use crate::spec::tests::sample;
+use crate::spec::Spec;
+use crate::spec::tests::{sample, with_mongodb};
 
 fn release(service: &str, version: &str, fill: char) -> Release {
     Release {
@@ -390,4 +391,79 @@ fn describe_masks_nothing_sensitive_and_is_readable() {
     let lines = p.describe();
     assert!(lines.iter().any(|l| l.contains("Synced + Healthy")));
     assert!(lines.iter().any(|l| l.starts_with("[vérification 1]")));
+}
+
+#[test]
+fn mongodb_backups_restores_and_drills() {
+    let spec = Spec::from_yaml(&with_mongodb(
+        "    drill: { every: 7d, target: rhel-drill }\n",
+    ))
+    .expect("spec");
+    let playbook_args = |req: &OperationRequest| {
+        let p = plan(&ctx(&spec, req, None, None)).expect("plan");
+        let StepAction::Exec(e) = &p.steps[0].action else {
+            panic!()
+        };
+        e.args.join(" ")
+    };
+
+    let backup = playbook_args(&request(
+        "prod",
+        Action::Backup {
+            policy: "erp-mongo".into(),
+        },
+    ));
+    assert!(backup.contains("playbooks/backup_mongodb.yml"), "{backup}");
+    assert!(
+        backup.contains("\"socle_mongodb_action\":\"backup\""),
+        "{backup}"
+    );
+    assert!(
+        backup.contains("\"socle_replica_set\":\"rs-erp\""),
+        "{backup}"
+    );
+
+    // PITR possible, mais seulement en place (PBM restaure le replica set).
+    let pitr = |in_place| {
+        request(
+            "prod",
+            Action::Restore {
+                policy: "erp-mongo".into(),
+                snapshot: None,
+                point_in_time: Some(Utc::now()),
+                in_place,
+            },
+        )
+    };
+    assert!(plan(&ctx(&spec, &pitr(false), None, None)).is_err());
+    let restore = playbook_args(&pitr(true));
+    assert!(
+        restore.contains("\"socle_mongodb_action\":\"restore\""),
+        "{restore}"
+    );
+    assert!(restore.contains("socle_point_in_time"), "{restore}");
+
+    // L'exercice vise le cluster jetable, jamais la production.
+    let p = plan(&ctx(
+        &spec,
+        &request(
+            "prod",
+            Action::RestoreDrill {
+                policy: "erp-mongo".into(),
+            },
+        ),
+        None,
+        None,
+    ))
+    .expect("plan");
+    let StepAction::Exec(e) = &p.steps[0].action else {
+        panic!()
+    };
+    let drill = e.args.join(" ");
+    assert!(
+        drill.contains("\"socle_mongodb_action\":\"drill\""),
+        "{drill}"
+    );
+    assert!(drill.contains("inventory/drill.yml"), "{drill}");
+    assert!(!drill.contains("inventory/prod.yml"), "{drill}");
 }

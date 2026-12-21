@@ -1,92 +1,69 @@
 # ---------------------------------------------------------------------------
-# AWS Solutions Architect Professional — RDS/Aurora, DynamoDB, ElastiCache
+# AWS Solutions Architect Professional — DocumentDB, DynamoDB, ElastiCache
 # ---------------------------------------------------------------------------
 
-# Subnet group pour les bases de donnees (multi-AZ)
-resource "aws_db_subnet_group" "main" {
-  name       = "${var.project_name}-db-subnet-group-${var.environment}"
+# Base applicative : Amazon DocumentDB (API compatible MongoDB), multi-AZ.
+# TLS obligatoire, journal d'audit et requêtes lentes exportés vers CloudWatch.
+resource "aws_docdb_cluster_parameter_group" "docdb" {
+  name   = "${var.project_name}-docdb-${var.environment}"
+  family = "docdb5.0"
+
+  parameter {
+    name  = "tls"
+    value = "enabled"
+  }
+
+  parameter {
+    name  = "audit_logs"
+    value = "enabled"
+  }
+
+  parameter {
+    name  = "profiler"
+    value = "enabled"
+  }
+
+  parameter {
+    name  = "profiler_threshold_ms"
+    value = "1000"
+  }
+}
+
+resource "aws_docdb_subnet_group" "main" {
+  name       = "${var.project_name}-docdb-subnet-group-${var.environment}"
   subnet_ids = aws_subnet.private[*].id
 
   tags = {
-    Name = "${var.project_name}-db-subnet-group"
+    Name = "${var.project_name}-docdb-subnet-group"
   }
 }
 
-# Cluster Aurora : journalisation des requetes + SSL obligatoire.
-resource "aws_rds_cluster_parameter_group" "aurora" {
-  name   = "${var.project_name}-aurora-pg-${var.environment}"
-  family = "aurora-postgresql15"
-
-  parameter {
-    name  = "log_statement"
-    value = "ddl"
-  }
-
-  parameter {
-    name  = "log_min_duration_statement"
-    value = "1000"
-  }
-
-  parameter {
-    name         = "rds.force_ssl"
-    value        = "1"
-    apply_method = "immediate"
-  }
+resource "aws_docdb_cluster" "main" {
+  cluster_identifier              = "${var.project_name}-docdb-${var.environment}"
+  engine                          = "docdb"
+  engine_version                  = "5.0.0"
+  master_username                 = "dbadmin"
+  master_password                 = local.db_password
+  db_subnet_group_name            = aws_docdb_subnet_group.main.name
+  vpc_security_group_ids          = [aws_security_group.internal.id]
+  db_cluster_parameter_group_name = aws_docdb_cluster_parameter_group.docdb.name
+  storage_encrypted               = true
+  kms_key_id                      = aws_kms_key.platform.arn
+  # Restauration à un instant donné sur toute la fenêtre de rétention.
+  backup_retention_period         = 7
+  preferred_backup_window         = "02:00-03:00"
+  skip_final_snapshot             = true
+  deletion_protection             = var.environment == "prod"
+  enabled_cloudwatch_logs_exports = ["audit", "profiler"]
 }
 
-# Role pour la supervision avancee (Enhanced Monitoring) RDS/Aurora.
-resource "aws_iam_role" "rds_monitoring" {
-  name = "${var.project_name}-rds-monitoring-${var.environment}"
-
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Action    = "sts:AssumeRole"
-      Effect    = "Allow"
-      Principal = { Service = "monitoring.rds.amazonaws.com" }
-    }]
-  })
-}
-
-resource "aws_iam_role_policy_attachment" "rds_monitoring" {
-  role       = aws_iam_role.rds_monitoring.name
-  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonRDSEnhancedMonitoringRole"
-}
-
-# Aurora PostgreSQL cluster
-resource "aws_rds_cluster" "aurora" {
-  cluster_identifier                  = "${var.project_name}-aurora-${var.environment}"
-  engine                              = "aurora-postgresql"
-  engine_version                      = "15.4"
-  database_name                       = "auroradb"
-  master_username                     = "dbadmin"
-  master_password                     = local.db_password
-  db_subnet_group_name                = aws_db_subnet_group.main.name
-  vpc_security_group_ids              = [aws_security_group.internal.id]
-  storage_encrypted                   = true
-  kms_key_id                          = aws_kms_key.platform.arn
-  db_cluster_parameter_group_name     = aws_rds_cluster_parameter_group.aurora.name
-  iam_database_authentication_enabled = true
-  copy_tags_to_snapshot               = true
-  backup_retention_period             = 7
-  skip_final_snapshot                 = true
-  deletion_protection                 = var.environment == "prod"
-  enabled_cloudwatch_logs_exports     = ["postgresql"]
-}
-
-resource "aws_rds_cluster_instance" "aurora_instances" {
-  count                      = 2
-  identifier                 = "${var.project_name}-aurora-${count.index + 1}-${var.environment}"
-  cluster_identifier         = aws_rds_cluster.aurora.id
-  instance_class             = "db.t3.medium"
-  engine                     = "aurora-postgresql"
-  publicly_accessible        = false
-  auto_minor_version_upgrade = true
-
-  monitoring_interval             = 60
-  monitoring_role_arn             = aws_iam_role.rds_monitoring.arn
-  performance_insights_enabled    = true
-  performance_insights_kms_key_id = aws_kms_key.platform.arn
+resource "aws_docdb_cluster_instance" "main" {
+  count                       = 2
+  identifier                  = "${var.project_name}-docdb-${count.index + 1}-${var.environment}"
+  cluster_identifier          = aws_docdb_cluster.main.id
+  instance_class              = "db.t3.medium"
+  auto_minor_version_upgrade  = true
+  enable_performance_insights = true
 }
 
 # DynamoDB table
@@ -153,8 +130,8 @@ resource "aws_elasticache_replication_group" "redis" {
 }
 
 # ---------------------------------------------------------------------------
-# AWS Backup : sauvegarde quotidienne d'Aurora (en complément du PITR continu,
-# RPO <= 5 min). Les sauvegardes des VMs et de Kubernetes, les exercices de
+# AWS Backup : sauvegarde quotidienne de DocumentDB (en complément du PITR
+# continu, RPO <= 5 min). Les sauvegardes des VMs et de Kubernetes, les exercices de
 # restauration et le suivi RPO/RTO sont pilotés par socle (socle.yaml).
 # ---------------------------------------------------------------------------
 resource "aws_backup_vault" "main" {
@@ -200,6 +177,6 @@ resource "aws_backup_selection" "databases" {
   plan_id      = aws_backup_plan.databases.id
 
   resources = [
-    aws_rds_cluster.aurora.arn,
+    aws_docdb_cluster.main.arn,
   ]
 }

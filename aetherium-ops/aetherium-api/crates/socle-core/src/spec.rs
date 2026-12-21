@@ -475,8 +475,9 @@ pub struct BackupPolicy {
 pub enum BackupSource {
     /// Fichiers sur VMs, via restic (dépôts S3, Azure Blob, GCS, Swift…).
     Files(FilesSource),
-    /// PostgreSQL autogéré, via pgBackRest (PITR par archivage WAL).
-    Postgres(PostgresSource),
+    /// MongoDB autogéré (replica set), via Percona Backup for MongoDB
+    /// (PITR par capture continue de l'oplog).
+    Mongodb(MongodbSource),
     /// Namespaces Kubernetes et volumes, via Velero.
     Kubernetes(KubernetesSource),
     /// Commandes génériques (bases managées, snapshots fournisseur…).
@@ -487,7 +488,7 @@ impl BackupSource {
     pub fn kind_name(&self) -> &'static str {
         match self {
             BackupSource::Files(_) => "files",
-            BackupSource::Postgres(_) => "postgres",
+            BackupSource::Mongodb(_) => "mongodb",
             BackupSource::Kubernetes(_) => "kubernetes",
             BackupSource::Command(_) => "command",
         }
@@ -510,9 +511,11 @@ pub struct FilesSource {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PostgresSource {
+pub struct MongodbSource {
     pub target: String,
-    pub stanza: String,
+    /// Nom du replica set sauvegardé (`rs.conf()._id`), contrôlé avant
+    /// chaque opération pour ne jamais agir sur le mauvais cluster.
+    pub replica_set: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1234,10 +1237,10 @@ impl Spec {
                         }
                     }
                 }
-                BackupSource::Postgres(p) => {
-                    expect_kind(&p.target, "vm", v);
-                    if !is_valid_name(&p.stanza) {
-                        v.err(format!("{ctx} : stanza pgBackRest invalide"));
+                BackupSource::Mongodb(m) => {
+                    expect_kind(&m.target, "vm", v);
+                    if !is_valid_name(&m.replica_set) {
+                        v.err(format!("{ctx} : nom de replica set invalide"));
                     }
                 }
                 BackupSource::Kubernetes(k) => {
@@ -1277,6 +1280,19 @@ impl Spec {
                     v.err(format!(
                         "{ctx} : un exercice sur source « command » exige la commande drill"
                     ));
+                }
+                // PBM restaure un cluster entier : l'exercice doit viser un
+                // cluster jetable distinct, jamais la production.
+                if let BackupSource::Mongodb(m) = &b.source {
+                    match &d.target {
+                        None => v.err(format!(
+                            "{ctx} : un exercice MongoDB exige drill.target (cluster d'exercice distinct de la source)"
+                        )),
+                        Some(t) if *t == m.target => v.err(format!(
+                            "{ctx} : drill.target doit différer de la cible source (l'exercice écraserait la production)"
+                        )),
+                        Some(t) => expect_kind(t, "vm", v),
+                    }
                 }
             }
         }
@@ -1511,6 +1527,60 @@ observability:
 
     pub fn sample() -> Spec {
         Spec::from_yaml(SAMPLE).expect("spécification d'exemple valide")
+    }
+
+    /// `SAMPLE` complété d'un cluster d'exercice et d'une politique MongoDB.
+    /// `drill` est inséré tel quel sous la politique (vide = pas d'exercice).
+    pub fn with_mongodb(drill: &str) -> String {
+        SAMPLE
+            .replace(
+                "targets:\n",
+                "targets:\n  rhel-drill: { kind: vm, provider: dc-paris, inventory: inventory/drill.yml, group: drill }\n",
+            )
+            .replace(
+                "runbooks:\n",
+                &format!(
+                    "  erp-mongo:\n    environment: prod\n    source: {{ kind: mongodb, target: rhel-prod, replica_set: rs-erp }}\n    every: 15m\n    rpo: 15m\n    rto: 1h\n    retention: {{ daily: 7 }}\n{drill}runbooks:\n"
+                ),
+            )
+    }
+
+    #[test]
+    fn mongodb_drill_needs_a_separate_cluster() {
+        let ok = Spec::from_yaml(&with_mongodb(
+            "    drill: { every: 7d, target: rhel-drill }\n",
+        ))
+        .expect("politique MongoDB valide");
+        assert_eq!(
+            ok.backup("erp-mongo")
+                .expect("politique")
+                .source
+                .kind_name(),
+            "mongodb"
+        );
+
+        for (drill, expected) in [
+            ("    drill: { every: 7d }\n", "exige drill.target"),
+            (
+                "    drill: { every: 7d, target: rhel-prod }\n",
+                "doit différer",
+            ),
+            (
+                "    drill: { every: 7d, target: eks-prod }\n",
+                "doit être de type vm",
+            ),
+        ] {
+            let Err(CoreError::InvalidSpec(errors)) = Spec::from_yaml(&with_mongodb(drill)) else {
+                panic!("exercice {drill:?} aurait dû être rejeté");
+            };
+            assert!(errors.join("\n").contains(expected), "{errors:?}");
+        }
+
+        let bad_rs = with_mongodb("").replace("replica_set: rs-erp", "replica_set: \"rs erp\"");
+        assert!(
+            Spec::from_yaml(&bad_rs).is_err(),
+            "nom de replica set invalide accepté"
+        );
     }
 
     #[test]

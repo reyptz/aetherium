@@ -153,8 +153,8 @@ resource "aws_iam_role" "config" {
 }
 
 resource "aws_iam_role_policy_attachment" "config" {
-  count      = var.enable_config ? 1 : 0
-  role       = aws_iam_role.config[0].name
+  count = var.enable_config ? 1 : 0
+  role  = aws_iam_role.config[0].name
   # "AWSConfigRole" a été retirée par AWS ; la policy managée actuelle est AWS_ConfigRole.
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWS_ConfigRole"
 }
@@ -183,15 +183,15 @@ resource "aws_securityhub_account" "main" {
   count = var.enable_securityhub ? 1 : 0
 }
 
-resource "aws_securityhub_standards_association" "cis" {
+resource "aws_securityhub_standards_subscription" "cis" {
   count         = var.enable_securityhub ? 1 : 0
-  depends_on    = [aws_securityhub_account.main[0]]
+  depends_on    = [aws_securityhub_account.main]
   standards_arn = "arn:aws:securityhub:${var.aws_region}::standards/cis-aws-foundations-benchmark/v/3.0.0"
 }
 
-resource "aws_securityhub_standards_association" "foundational" {
+resource "aws_securityhub_standards_subscription" "foundational" {
   count         = var.enable_securityhub ? 1 : 0
-  depends_on    = [aws_securityhub_account.main[0]]
+  depends_on    = [aws_securityhub_account.main]
   standards_arn = "arn:aws:securityhub:${var.aws_region}::standards/aws-foundational-security-best-practices/v/1.0.0"
 }
 

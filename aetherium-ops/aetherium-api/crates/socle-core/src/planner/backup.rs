@@ -1,5 +1,6 @@
 //! Sauvegardes, restaurations et exercices : un seul modèle de politique,
-//! plusieurs outils (restic, pgBackRest, Velero, commandes fournisseur).
+//! plusieurs outils (restic, Percona Backup for MongoDB, Velero, commandes
+//! fournisseur).
 
 use std::collections::BTreeMap;
 
@@ -12,7 +13,7 @@ use crate::spec::{BackupPolicy, BackupSource, CommandSource, Retention};
 use crate::{CoreError, Result, format_ts};
 
 const RESTIC_PLAYBOOK: &str = "playbooks/backup_restic.yml";
-const PGBACKREST_PLAYBOOK: &str = "playbooks/backup_pgbackrest.yml";
+const MONGODB_PLAYBOOK: &str = "playbooks/backup_mongodb.yml";
 
 fn policy_for<'a>(ctx: &PlanContext<'a>, name: &str) -> Result<&'a BackupPolicy> {
     let policy = ctx.spec.backup(name)?;
@@ -83,14 +84,14 @@ pub(super) fn plan_backup(ctx: &PlanContext<'_>, name: &str) -> Result<Plan> {
             }),
             7_200,
         ),
-        BackupSource::Postgres(p) => ansible_playbook(
+        BackupSource::Mongodb(m) => ansible_playbook(
             ctx.spec,
-            format!("Sauvegarde pgBackRest (stanza {})", p.stanza),
-            vm_target(ctx.spec, &p.target)?,
-            PGBACKREST_PLAYBOOK,
+            format!("Sauvegarde PBM (replica set {})", m.replica_set),
+            vm_target(ctx.spec, &m.target)?,
+            MONGODB_PLAYBOOK,
             &json!({
-                "socle_pgbackrest_action": "backup",
-                "socle_stanza": p.stanza,
+                "socle_mongodb_action": "backup",
+                "socle_replica_set": m.replica_set,
                 "socle_policy": name,
                 "socle_environment": env,
                 "socle_operation": ctx.operation_id,
@@ -146,11 +147,11 @@ pub(super) fn plan_restore(
     if pit.is_some()
         && !matches!(
             policy.source,
-            BackupSource::Postgres(_) | BackupSource::Command(_)
+            BackupSource::Mongodb(_) | BackupSource::Command(_)
         )
     {
         return Err(CoreError::invalid(
-            "la restauration à un instant donné n'est disponible que pour PostgreSQL (pgBackRest) ou les commandes fournisseur",
+            "la restauration à un instant donné n'est disponible que pour MongoDB (PBM) ou les commandes fournisseur",
         ));
     }
     let step = match &policy.source {
@@ -170,20 +171,20 @@ pub(super) fn plan_restore(
             }),
             7_200,
         ),
-        BackupSource::Postgres(p) => {
+        BackupSource::Mongodb(m) => {
             if !in_place {
                 return Err(CoreError::invalid(
-                    "pgBackRest restaure l'instance en place : confirmez avec in_place, ou lancez un exercice de restauration",
+                    "PBM restaure le replica set en place : confirmez avec in_place, ou lancez un exercice de restauration",
                 ));
             }
             ansible_playbook(
                 ctx.spec,
-                format!("Restauration pgBackRest (stanza {})", p.stanza),
-                vm_target(ctx.spec, &p.target)?,
-                PGBACKREST_PLAYBOOK,
+                format!("Restauration PBM (replica set {})", m.replica_set),
+                vm_target(ctx.spec, &m.target)?,
+                MONGODB_PLAYBOOK,
                 &json!({
-                    "socle_pgbackrest_action": "restore",
-                    "socle_stanza": p.stanza,
+                    "socle_mongodb_action": "restore",
+                    "socle_replica_set": m.replica_set,
                     "socle_policy": name,
                     "socle_environment": env,
                     "socle_operation": ctx.operation_id,
@@ -279,16 +280,25 @@ pub(super) fn plan_drill(ctx: &PlanContext<'_>, name: &str) -> Result<Plan> {
                 policy.rto.as_secs().max(600) * 2,
             ));
         }
-        BackupSource::Postgres(p) => {
-            let target = drill.target.as_deref().unwrap_or(&p.target);
+        BackupSource::Mongodb(m) => {
+            // Validé par la spec : cible d'exercice obligatoire et distincte.
+            let target = drill
+                .target
+                .as_deref()
+                .ok_or_else(|| CoreError::invalid("un exercice MongoDB exige drill.target"))?;
+            if target == m.target {
+                return Err(CoreError::invalid(
+                    "l'exercice MongoDB ne peut pas viser le cluster source",
+                ));
+            }
             steps.push(ansible_playbook(
                 ctx.spec,
-                "Exercice de restauration pgBackRest".to_string(),
+                "Exercice de restauration PBM".to_string(),
                 vm_target(ctx.spec, target)?,
-                PGBACKREST_PLAYBOOK,
+                MONGODB_PLAYBOOK,
                 &json!({
-                    "socle_pgbackrest_action": "drill",
-                    "socle_stanza": p.stanza,
+                    "socle_mongodb_action": "drill",
+                    "socle_replica_set": m.replica_set,
                     "socle_policy": name,
                     "socle_environment": env,
                     "socle_operation": ctx.operation_id,

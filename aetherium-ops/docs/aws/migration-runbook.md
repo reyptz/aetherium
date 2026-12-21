@@ -7,7 +7,7 @@ Ce runbook documente la stratégie de migration vers AWS pour le lab `aetherium`
 | Stratégie | Description | Cas d'usage dans le lab |
 |:---|:---|:---|
 | **Rehost** | Lift-and-shift : VM on-premise -> EC2 | Serveurs applicatifs, bastion |
-| **Replatform** | Leger changement sans refonte code | Base de données MySQL/PostgreSQL -> RDS/Aurora via DMS |
+| **Replatform** | Leger changement sans refonte code | Base de données MySQL/PostgreSQL/MongoDB -> DocumentDB via DMS |
 | **Refactor** | Réarchitecture en microservices / cloud-native | Monolithe ERP -> conteneurs ECS/EKS |
 | **Repurchase** | Remplacement par un SaaS / managed service | SIEM Wazuh on-premise -> service cloud-native |
 | **Retain** | Garder en local | Legacy incompatible ou non rentable à migrer |

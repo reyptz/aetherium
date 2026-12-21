@@ -24,8 +24,8 @@
 
 3. **Vérifier la base de données**
    ```bash
-   kubectl get pods -n billing -l app=postgres
-   kubectl logs -n billing -l app=postgres --tail=100
+   kubectl get pods -n billing -l app=mongodb
+   kubectl logs -n billing -l app=mongodb --tail=100
    ```
 
 4. **Vérifier les dépendances**

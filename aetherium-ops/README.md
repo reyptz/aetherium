@@ -44,7 +44,7 @@ Documentation : [architecture](docs/socle/architecture.md) · [exploitation](doc
 | **ALB** | Répartiteur de charge applicatif public |
 | **Serveurs applicatifs RHEL** | Instances EC2 privées avec hardening cloud-init |
 | **EKS** | Cluster Kubernetes (déploiements GitOps Argo CD) |
-| **Aurora PostgreSQL** | Base managée chiffrée, PITR (RPO ≤ 5 min), AWS Backup quotidien |
+| **Amazon DocumentDB** | Base MongoDB managée chiffrée, TLS imposé, PITR (RPO ≤ 5 min), AWS Backup quotidien |
 | **ElastiCache Redis** | Cache applicatif chiffré |
 | **S3 backups** | Dépôts restic/Velero versionnés et chiffrés KMS (copies OVHcloud/Scaleway) |
 | **CloudWatch / SNS** | Observabilité et alertes |
@@ -92,7 +92,7 @@ Documentation : [architecture](docs/socle/architecture.md) · [exploitation](doc
 ### Automatisation
 - **Plan de contrôle socle** : un seul circuit (portes → approbations → exécution → vérification → retour arrière) pour tous les changements.
 - **Provisioning** des ressources AWS via Terraform (état distant S3 verrouillé, plan approuvé puis appliqué par socle).
-- **Configuration Management** RHEL avec Ansible (déploiement par lots, correctifs, sauvegardes restic/pgBackRest).
+- **Configuration Management** RHEL avec Ansible (déploiement par lots, correctifs, sauvegardes restic/Percona Backup for MongoDB).
 - **CI/CD** GitHub Actions : tests, audit des dépendances, scan Trivy et signature cosign de l'image.
 - **GitOps** avec Argo CD (Argo Rollouts canary en production).
 

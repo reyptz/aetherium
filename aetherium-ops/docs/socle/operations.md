@@ -106,7 +106,7 @@ versionné sans secret, `backend/<env>.hcl` pour l'état distant verrouillé) :
 
 | Stack | Dossier | Rôle | Environnements |
 |---|---|---|---|
-| `aws-core` | `infrastructure/terraform/aws` | Production principale (VPC, EKS, RHEL EC2, Aurora) | dev, staging, prod |
+| `aws-core` | `infrastructure/terraform/aws` | Production principale (VPC, EKS, RHEL EC2, DocumentDB) | dev, staging, prod |
 | `azure-dr` | `infrastructure/terraform/azure` | Reprise d'activité (AKS, VMs RHEL optionnelles) | prod |
 | `gcp-preview` | `infrastructure/terraform/gcp` | GKE privé, environnements éphémères et analytique | dev |
 | `ovh-backup` | `infrastructure/terraform/ovh` | Copies de sauvegarde souveraines, Managed Kubernetes (prod) | prod |
@@ -127,19 +127,28 @@ socle backup run rhel-files -e prod
 socle backup drill erp-k8s -e prod                   # restauration jetable, mesure du RTO
 socle backup restore rhel-files -e prod --confirm prod --ticket CHG-1400              # à côté de l'existant
 socle backup restore rhel-files -e prod --in-place --confirm prod --ticket CHG-1401   # écrase (approbation requise)
-socle backup drill aurora-erp -e prod                # clone PITR Aurora mesuré, supprimé ensuite
+socle backup drill docdb-erp -e prod                 # restauration PITR DocumentDB mesurée, supprimée ensuite
 ```
 
-**Aurora (`aurora-erp`)** : le RPO de la base repose sur le PITR natif. socle
+**DocumentDB (`docdb-erp`)** : la base MongoDB de l'ERP tourne sur Amazon
+DocumentDB (API compatible MongoDB). Son RPO repose sur le PITR natif. socle
 le **vérifie** toutes les 15 minutes : l'action `check` de
-`playbooks/aurora_pitr.yml` échoue si le dernier point restaurable a plus de
+`playbooks/docdb_pitr.yml` échoue si le dernier point restaurable a plus de
 15 minutes, ce qui déclenche l'alerte et l'incident RPO. Chaque semaine,
-l'exercice clone le cluster au dernier instant restaurable (copy-on-write),
-crée une instance de test, contrôle la connectivité puis supprime tout ;
-sa durée est comparée au RTO d'une heure. La rétention quotidienne reste
-assurée par AWS Backup (35 jours). Prérequis : l'identité de socle peut
-créer et supprimer des clusters et instances RDS `socle-drill-*` dans le
-sous-réseau et les groupes de sécurité d'Aurora.
+l'exercice restaure le cluster au dernier instant restaurable dans un cluster
+jetable, crée une instance de test, contrôle la connectivité puis supprime
+tout ; sa durée est comparée au RTO d'une heure. La rétention quotidienne
+reste assurée par AWS Backup (35 jours). Prérequis : l'identité de socle peut
+créer et supprimer des clusters et instances DocumentDB `socle-drill-*` dans
+le sous-réseau et les groupes de sécurité du cluster.
+
+**MongoDB autogéré (source `mongodb`)** : pour un replica set sur VMs, la
+source `{ kind: mongodb, target: <vm>, replica_set: <nom> }` s'appuie sur
+Percona Backup for MongoDB (`playbooks/backup_mongodb.yml`). La capture
+continue de l'oplog donne la restauration à un instant donné (en place
+uniquement, avec approbation). L'exercice exige un `drill.target` distinct de
+la production : un cluster jetable qui lit le même stockage PBM ; socle refuse
+une spécification où l'exercice viserait la source.
 
 L'ordonnanceur lance les sauvegardes à la cadence déclarée (`every`) et les
 exercices (`drill.every`). Il ouvre un incident Sev2 si le RPO est dépassé en
@@ -147,8 +156,9 @@ production, et le résout dès que le RPO est de nouveau tenu.
 
 Prérequis sur les hôtes (provisionnés hors socle, jamais transmis par lui) :
 `/etc/socle/restic.password` et `/etc/socle/restic.env` (root, 0600), ainsi
-que la configuration pgBackRest (`/etc/pgbackrest/pgbackrest.conf`) pour les
-politiques `postgres`. Les dépôts `copies` (OVHcloud, Scaleway) appliquent la
+que l'URI de connexion de PBM (`/etc/socle/pbm.uri`, utilisateur dédié) et
+des agents `pbm-agent` configurés sur chaque nœud pour les politiques
+`mongodb`. Les dépôts `copies` (OVHcloud, Scaleway) appliquent la
 règle 3-2-1 chez un autre fournisseur. Activez le verrouillage d'objets (WORM)
 sur les buckets de sauvegarde pour vous protéger des rançongiciels.
 
@@ -204,4 +214,4 @@ socle token list                         # revue des jetons (expiration, dernier
 - Rendre bloquants les scans Checkov des zones d'accueil Azure, GCP, OVHcloud
   et Scaleway (aujourd'hui en rapport non bloquant) après traitement des écarts.
 - Empaqueter l'agent eBPF Shinra (unité systemd sur hôtes dédiés).
-- Contrôle applicatif (requête SQL) dans l'exercice Aurora, en plus de la connectivité.
+- Contrôle applicatif (requête MongoDB) dans l'exercice DocumentDB, en plus de la connectivité.

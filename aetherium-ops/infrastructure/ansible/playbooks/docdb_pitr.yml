@@ -1,52 +1,52 @@
 ---
-# Aurora PostgreSQL : surveillance du RPO et exercice de restauration PITR,
-# pilotés par socle (politique `aurora-erp`, source `command`). Exécuté en
-# local (--inventory=localhost, --connection=local) avec l'identité cloud de
-# socle (IRSA) : aucun secret transmis.
+# Amazon DocumentDB (base MongoDB de l'ERP) : surveillance du RPO et exercice
+# de restauration PITR, pilotés par socle (politique `docdb-erp`, source
+# `command`). Exécuté en local (--inventory=localhost, --connection=local)
+# avec l'identité cloud de socle (IRSA) et l'AWS CLI : aucun secret transmis.
 #
-# Actions (socle_rds_action) :
-#   check : échoue si le dernier point de restauration (PITR) est plus ancien
-#           que rpo_seconds — socle en déduit la conformité RPO et alerte ;
-#   drill : clone PITR « copy-on-write » du cluster, instance de test, contrôle
-#           de connectivité, puis suppression garantie. socle mesure la durée
-#           et la compare au RTO.
+# Actions (socle_docdb_action) :
+#   check : échoue si le dernier point restaurable (PITR) est plus ancien que
+#           rpo_seconds — socle en déduit la conformité RPO et alerte ;
+#   drill : restauration PITR dans un cluster jetable, instance de test,
+#           contrôle de connectivité, puis suppression garantie. socle mesure
+#           la durée et la compare au RTO.
 # La rétention quotidienne (35 j) reste assurée par AWS Backup (Terraform).
-- name: "Aurora {{ socle_rds_action }} ({{ cluster_id }})"
+- name: "DocumentDB {{ socle_docdb_action }} ({{ cluster_id }})"
   hosts: localhost
   connection: local
   gather_facts: false
   vars:
     aws_region: eu-west-3
-    cluster_id: aetherium-aurora-prod
+    cluster_id: aetherium-docdb-prod
     rpo_seconds: 900
     drill_instance_class: db.t3.medium
     drill_cluster: "socle-drill-{{ socle_operation }}"
     drill_instance: "socle-drill-{{ socle_operation }}-1"
+    aws_base: [aws, docdb, "--region={{ aws_region }}", --output=json]
 
   pre_tasks:
     - name: Vérifier les paramètres transmis par socle
       ansible.builtin.assert:
         that:
-          - socle_rds_action in ['check', 'drill']
+          - socle_docdb_action in ['check', 'drill']
           - socle_operation is match('^[a-z0-9]{1,12}$')
         fail_msg: "paramètres socle invalides"
 
     - name: Lire l'état du cluster source
-      amazon.aws.rds_cluster_info:
-        region: "{{ aws_region }}"
-        db_cluster_identifier: "{{ cluster_id }}"
-      register: source_info
+      ansible.builtin.command:
+        argv: "{{ aws_base + ['describe-db-clusters', '--db-cluster-identifier=' ~ cluster_id] }}"
+      register: source_raw
+      changed_when: false
 
-    - name: Le cluster source doit exister
-      ansible.builtin.assert:
-        that: source_info.clusters | length == 1
-        fail_msg: "cluster {{ cluster_id }} introuvable"
+    - name: Retenir la description du cluster source
+      ansible.builtin.set_fact:
+        source_cluster: "{{ (source_raw.stdout | from_json).DBClusters[0] }}"
 
   tasks:
     - name: Contrôle du RPO (fraîcheur du PITR)
-      when: socle_rds_action == 'check'
+      when: socle_docdb_action == 'check'
       vars:
-        latest: "{{ source_info.clusters[0].latest_restorable_time | string | regex_replace('(\\.\\d+)?(\\+00:00|Z)$', '') }}"
+        latest: "{{ source_cluster.LatestRestorableTime | regex_replace('(\\.\\d+)?(\\+00:00|Z)$', '') }}"
         lag_seconds: "{{ (now(utc=True) - (latest | to_datetime('%Y-%m-%dT%H:%M:%S'))).total_seconds() | int }}"
       ansible.builtin.assert:
         that: lag_seconds | int <= rpo_seconds | int
@@ -54,56 +54,63 @@
         fail_msg: "RPO dépassé : dernier point restaurable il y a {{ lag_seconds }} s (objectif {{ rpo_seconds }} s)"
 
     - name: Exercice de restauration PITR
-      when: socle_rds_action == 'drill'
+      when: socle_docdb_action == 'drill'
       block:
-        - name: Cloner le cluster au dernier instant restaurable (copy-on-write)
-          amazon.aws.rds_cluster:
-            region: "{{ aws_region }}"
-            db_cluster_identifier: "{{ drill_cluster }}"
-            creation_source: cluster
-            source_db_cluster_identifier: "{{ cluster_id }}"
-            restore_type: copy-on-write
-            use_latest_restorable_time: true
-            engine: aurora-postgresql
-            db_subnet_group_name: "{{ source_info.clusters[0].db_subnet_group }}"
-            vpc_security_group_ids: "{{ source_info.clusters[0].vpc_security_groups | map(attribute='vpc_security_group_id') | list }}"
-            tags:
-              managed_by: socle
-              purpose: restore-drill
-            wait: true
+        - name: Restaurer le cluster au dernier instant restaurable
+          ansible.builtin.command:
+            argv: >-
+              {{ aws_base + ['restore-db-cluster-to-point-in-time',
+                 '--source-db-cluster-identifier=' ~ cluster_id,
+                 '--db-cluster-identifier=' ~ drill_cluster,
+                 '--use-latest-restorable-time',
+                 '--db-subnet-group-name=' ~ source_cluster.DBSubnetGroup,
+                 '--vpc-security-group-ids'] + (source_cluster.VpcSecurityGroups | map(attribute='VpcSecurityGroupId') | list)
+                 + ['--tags', 'Key=managed_by,Value=socle', 'Key=purpose,Value=restore-drill'] }}
 
         - name: Créer l'instance de test du clone
-          amazon.aws.rds_instance:
-            region: "{{ aws_region }}"
-            db_instance_identifier: "{{ drill_instance }}"
-            db_cluster_identifier: "{{ drill_cluster }}"
-            engine: aurora-postgresql
-            db_instance_class: "{{ drill_instance_class }}"
-            publicly_accessible: false
-            tags:
-              managed_by: socle
-              purpose: restore-drill
-            wait: true
-          register: drill_db
+          ansible.builtin.command:
+            argv: >-
+              {{ aws_base + ['create-db-instance',
+                 '--db-instance-identifier=' ~ drill_instance,
+                 '--db-cluster-identifier=' ~ drill_cluster,
+                 '--db-instance-class=' ~ drill_instance_class,
+                 '--engine=docdb'] }}
+
+        - name: Attendre que l'instance soit disponible
+          ansible.builtin.command:
+            argv: "{{ aws_base + ['wait', 'db-instance-available', '--db-instance-identifier=' ~ drill_instance] }}"
+          changed_when: false
+
+        - name: Lire le point d'accès du clone
+          ansible.builtin.command:
+            argv: "{{ aws_base + ['describe-db-instances', '--db-instance-identifier=' ~ drill_instance] }}"
+          register: drill_raw
+          changed_when: false
 
         - name: La base restaurée doit accepter les connexions
+          vars:
+            endpoint: "{{ (drill_raw.stdout | from_json).DBInstances[0].Endpoint }}"
           ansible.builtin.wait_for:
-            host: "{{ drill_db.endpoint.address }}"
-            port: "{{ drill_db.endpoint.port }}"
+            host: "{{ endpoint.Address }}"
+            port: "{{ endpoint.Port }}"
             timeout: 600
       always:
-        # Pas d'échec masqué : un clone oublié coûte. « absent » est idempotent.
+        # Pas d'échec masqué : un clone oublié coûte. Une ressource déjà
+        # absente n'est pas une erreur.
         - name: Supprimer l'instance de test
-          amazon.aws.rds_instance:
-            region: "{{ aws_region }}"
-            db_instance_identifier: "{{ drill_instance }}"
-            state: absent
-            skip_final_snapshot: true
-            wait: true
+          ansible.builtin.command:
+            argv: "{{ aws_base + ['delete-db-instance', '--db-instance-identifier=' ~ drill_instance] }}"
+          register: del_instance
+          failed_when: del_instance.rc != 0 and 'NotFound' not in del_instance.stderr
+
+        - name: Attendre la suppression de l'instance
+          ansible.builtin.command:
+            argv: "{{ aws_base + ['wait', 'db-instance-deleted', '--db-instance-identifier=' ~ drill_instance] }}"
+          changed_when: false
+          when: del_instance.rc == 0
 
         - name: Supprimer le clone
-          amazon.aws.rds_cluster:
-            region: "{{ aws_region }}"
-            db_cluster_identifier: "{{ drill_cluster }}"
-            state: absent
-            skip_final_snapshot: true
+          ansible.builtin.command:
+            argv: "{{ aws_base + ['delete-db-cluster', '--db-cluster-identifier=' ~ drill_cluster, '--skip-final-snapshot'] }}"
+          register: del_cluster
+          failed_when: del_cluster.rc != 0 and 'NotFound' not in del_cluster.stderr
