@@ -48,7 +48,7 @@ jobs:
         working-directory: aetherium-ops/infrastructure/terraform/${{ matrix.stack }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
@@ -87,7 +87,7 @@ jobs:
             soft_fail: true
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Run Checkov
         # Version épinglée (jamais @master).
@@ -111,7 +111,7 @@ jobs:
       TF_VAR_allowed_ssh_cidr: ${{ vars.ALLOWED_SSH_CIDR }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
