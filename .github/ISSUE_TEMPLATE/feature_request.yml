@@ -1,0 +1,28 @@
+name: Proposer une amélioration
+description: Une idée de fonctionnalité ou d'amélioration.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Le problème
+      description: Quelle situation cette proposition améliore-t-elle ?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: La proposition
+      description: Ce que vous imaginez, aussi concrètement que possible.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives envisagées
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contribution
+      options:
+        - label: Je peux proposer une pull request pour cette amélioration.

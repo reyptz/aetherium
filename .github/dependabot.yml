@@ -1,0 +1,29 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /aetherium-react
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directory: /aetherium-crypto
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker-compose
+    directory: /aetherium-ops
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /aetherium-ops/aetherium-api
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /aetherium-ops/aetherium-api
+    schedule:
+      interval: weekly
+    groups:
+      aetherium-rust:
+        patterns: ["*"]

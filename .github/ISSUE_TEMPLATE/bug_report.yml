@@ -1,0 +1,58 @@
+name: Signaler un bug
+description: Quelque chose ne fonctionne pas comme prévu.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Merci ! Pour une faille de sécurité, n'utilisez pas ce formulaire : voir SECURITY.md.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Composant
+      options:
+        - aetherium-api / socle
+        - Shinra (honeypots, agent eBPF)
+        - Console (aetherium-react)
+        - KEM (aetherium-crypto)
+        - Terraform
+        - Ansible
+        - GitOps / Kubernetes
+        - Documentation
+        - Autre
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: Ce qui se passe
+      description: Le comportement observé, avec les messages d'erreur éventuels.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Ce qui était attendu
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Étapes pour reproduire
+      placeholder: |
+        1. cd aetherium-ops && make api-up
+        2. …
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environnement
+      description: OS, commit ou version, versions de Rust / Node / Python / Docker selon le cas.
+      placeholder: "Windows 11, commit abc1234, rustc 1.88, Docker 27"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Journaux
+      description: Retirez tout jeton, mot de passe ou adresse privée avant de coller.
+      render: text

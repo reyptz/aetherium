@@ -1,0 +1,94 @@
+---
+- name: Hardening OS RHEL
+  hosts: rhel_servers
+  become: yes
+  tasks:
+    - name: Mise a jour du cache dnf
+      dnf:
+        update_cache: yes
+
+    # fail2ban n'est pas dans les dépôts RHEL : il provient d'EPEL.
+    - name: Importer la cle GPG EPEL
+      ansible.builtin.rpm_key:
+        key: "https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-{{ ansible_distribution_major_version }}"
+        state: present
+
+    - name: Activer le depot EPEL
+      dnf:
+        name: "https://dl.fedoraproject.org/pub/epel/epel-release-latest-{{ ansible_distribution_major_version }}.noarch.rpm"
+        state: present
+
+    - name: Installation des paquets de securite
+      dnf:
+        name:
+          - firewalld
+          - fail2ban
+          - dnf-automatic
+          - audit
+          - chrony
+        state: present
+
+    - name: Demarrer et activer firewalld
+      service:
+        name: firewalld
+        state: started
+        enabled: yes
+
+    - name: Activer le service SSH dans firewalld
+      ansible.posix.firewalld:
+        service: ssh
+        permanent: yes
+        state: enabled
+        immediate: yes
+        zone: public
+
+    - name: Configuration SSH securisee (drop-in prioritaire, validé avant reload)
+      copy:
+        dest: /etc/ssh/sshd_config.d/00-lab-hardening.conf
+        owner: root
+        group: root
+        mode: '0600'
+        validate: '/usr/sbin/sshd -t -f %s'
+        content: |
+          PermitRootLogin no
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PermitEmptyPasswords no
+          AllowAgentForwarding no
+          X11Forwarding no
+          MaxAuthTries 3
+          ClientAliveInterval 300
+          ClientAliveCountMax 3
+      notify: restart sshd
+
+    - name: Configuration fail2ban SSH
+      copy:
+        dest: /etc/fail2ban/jail.local
+        content: |
+          [sshd]
+          enabled = true
+          maxretry = 5
+          bantime = 3600
+      notify: restart fail2ban
+
+    - name: Demarrer et activer les services
+      service:
+        name: "{{ item }}"
+        state: started
+        enabled: yes
+      loop:
+        - fail2ban
+        - chronyd
+        - auditd
+        - dnf-automatic.timer
+
+  handlers:
+    - name: restart sshd
+      service:
+        name: sshd
+        state: restarted
+
+    - name: restart fail2ban
+      service:
+        name: fail2ban
+        state: restarted

@@ -1,0 +1,8 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: erp-app
+  namespace: erp-prod
+# Les probes, le DNS et secretKeyRef sont gérés par Kubernetes.
+# L'application n'appelle pas l'API : aucun droit de lecture de secrets requis.
+rules: []

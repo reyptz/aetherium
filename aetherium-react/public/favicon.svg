@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" role="img" aria-label="Aetherium">
+  <rect x="0.5" y="0.5" width="31" height="31" rx="7.5" fill="#f3f4f7"/>
+  <g fill="#0a0b0f">
+    <rect x="16" y="8" width="3" height="16"/>
+    <rect x="16" y="8" width="8" height="3"/>
+    <rect x="16" y="14.5" width="7" height="3"/>
+    <rect x="13" y="14.5" width="4" height="3"/>
+    <rect x="16" y="21" width="8" height="3"/>
+    <path d="M13 8 H16 L11 24 H8 Z"/>
+  </g>
+</svg>

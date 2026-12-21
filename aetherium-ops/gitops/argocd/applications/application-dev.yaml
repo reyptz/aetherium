@@ -1,0 +1,22 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: erp-dev
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: erp
+  source:
+    repoURL: https://github.com/reyptz/aetherium.git
+    targetRevision: main
+    path: aetherium-ops/gitops/apps/erp/overlays/dev
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: erp-dev
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

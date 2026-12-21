@@ -1,0 +1,60 @@
+name: CI — aetherium-react
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'aetherium-react/**'
+      - '.github/workflows/cicd.yml'
+  pull_request:
+    branches: [main, master]
+    paths:
+      - 'aetherium-react/**'
+      - '.github/workflows/cicd.yml'
+
+# Moindre privilège par défaut pour GITHUB_TOKEN.
+permissions:
+  contents: read
+
+env:
+  APP_DIR: aetherium-react
+
+jobs:
+  # -------------------------------------------------------------------------
+  # Qualité : audit des dépendances, lint et build de production Vite
+  # -------------------------------------------------------------------------
+  test:
+    name: Lint & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: ${{ env.APP_DIR }}/package-lock.json
+
+      - name: Install dependencies
+        working-directory: ${{ env.APP_DIR }}
+        run: npm ci --ignore-scripts
+
+      - name: Audit production dependencies
+        working-directory: ${{ env.APP_DIR }}
+        run: npm audit --omit=dev --audit-level=moderate
+
+      - name: Lint
+        working-directory: ${{ env.APP_DIR }}
+        run: npm run lint
+
+      - name: Build
+        working-directory: ${{ env.APP_DIR }}
+        run: npm run build
+
+  # -------------------------------------------------------------------------
+  # Le frontend est servi en statique par aetherium-api (AETHERIUM_WEB_DIST) :
+  # pas d'image Docker dédiée. L'image backend et son scan/signature sont
+  # couverts par .github/workflows/socle.yml (job "image").
+  # -------------------------------------------------------------------------

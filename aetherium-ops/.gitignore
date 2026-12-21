@@ -1,0 +1,128 @@
+# ---------------------------------------------------------------
+# Système d'exploitation
+# ---------------------------------------------------------------
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# ---------------------------------------------------------------
+# IDEs & Editeurs
+# ---------------------------------------------------------------
+.vscode/
+.idea/
+*.code-workspace
+
+# ---------------------------------------------------------------
+# Terraform
+# ---------------------------------------------------------------
+*.tfstate
+*.tfstate.*.backup
+*.tfstate.backup
+*.tfvars
+*.tfvars.json
+# Variables NON sensibles par environnement : versionnées (secrets via TF_VAR_*/coffre).
+!infrastructure/terraform/*/env/*.tfvars
+.terraform/
+.terraform.lock.hcl
+terraform.tfplan
+
+# ---------------------------------------------------------------
+# Ansible
+# ---------------------------------------------------------------
+*.retry
+ansible/*.log
+
+# ---------------------------------------------------------------
+# Packer
+# ---------------------------------------------------------------
+packer_cache/
+*.pkrvars.hcl
+
+# ---------------------------------------------------------------
+# Secrets & Cles
+# ---------------------------------------------------------------
+.env
+.env.*
+# Modèles de configuration sans secret : versionnés.
+!.env.example
+*.pem
+id_rsa
+id_ed25519
+*.key
+*.p12
+*.pfx
+# NOTE : les cles publiques sont fournies via variables d'environnement
+# ou secrets managers ; ne jamais versionner de materiel cryptographique.
+
+# ---------------------------------------------------------------
+# Cloud & Containers
+# ---------------------------------------------------------------
+node_modules/
+*.lock
+# Builds reproductibles de socle : le Cargo.lock d'une application se versionne.
+!aetherium-api/Cargo.lock
+*.log
+
+# ---------------------------------------------------------------
+# Python
+# ---------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+.venv/
+venv/
+
+# ---------------------------------------------------------------
+# DFIR & Malware Analysis Artifacts
+# ---------------------------------------------------------------
+analysis-*/
+dfir-*/
+cis-audit-*/
+*.dmp
+*.lime
+*.mem
+
+# ---------------------------------------------------------------
+# MLOps & Backstage
+# ---------------------------------------------------------------
+mlruns/
+models/
+*.pt
+*.h5
+*.pkl
+backstage-app/
+
+# ---------------------------------------------------------------
+# Divers
+# ---------------------------------------------------------------
+*.tmp
+*.bak
+*.tar.gz
+*.zip
+
+# ---------------------------------------------------------------
+# Quarantaine de refonte (hors périmètre)
+# ---------------------------------------------------------------
+delete/
+
+
+# ---------------------------------------------------------------
+# Shinra Defense (apps/shinra)
+# ---------------------------------------------------------------
+target/
+chroma_db/
+*.db
+*.sqlite
+*.sqlite3
+
+# ---------------------------------------------------------------
+# socle (base locale du mode --local, plans Terraform temporaires)
+# ---------------------------------------------------------------
+.socle/
+.socle-*.tfplan
+
+# Jeton socle d'Alertmanager (stack de monitoring locale)
+observability/secrets/

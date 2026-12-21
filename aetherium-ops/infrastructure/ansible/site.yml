@@ -1,0 +1,24 @@
+---
+# Playbook principal — Lab SysAdmin / SecOps / RHCSA
+# Usage: ansible-playbook -i inventory/inventory.yml site.yml
+
+# Phase 1 — OS Hardening
+- import_playbook: playbooks/hardening.yml
+- import_playbook: playbooks/selinux.yml
+- import_playbook: playbooks/cis_benchmark.yml
+- import_playbook: playbooks/bastion_hardening.yml
+
+# Phase 2 — Storage & Filesystems (RHCSA)
+- import_playbook: playbooks/lvm_storage.yml
+
+# Phase 3 — Networking & Firewall (RHCSA)
+- import_playbook: playbooks/firewalld_network.yml
+
+# Phase 4 — Containers & Platforms (RHCSA)
+- import_playbook: playbooks/podman_containers.yml
+
+# Phase 5 — Scheduling & Permissions (RHCSA)
+- import_playbook: playbooks/cron_acls.yml
+
+# Phase 6 — Boot & Recovery (RHCSA)
+- import_playbook: playbooks/boot_recovery.yml

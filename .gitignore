@@ -1,4 +1,5 @@
-# Aetherium Project - Python Cryptographic Library
+# Aetherium monorepo (aetherium-crypto, aetherium-ops, aetherium-react)
+# Chaque sous-projet a aussi son propre .gitignore.
 
 # Python
 __pycache__/
@@ -14,6 +15,10 @@ env/
 ENV/
 env.bak/
 venv.bak/
+# `env/` et `ENV/` ci-dessus visent des virtualenvs ; sous Windows (git
+# insensible à la casse) ils masqueraient aussi les variables Terraform
+# versionnées.
+!aetherium-ops/infrastructure/terraform/*/env/
 
 # Distribution / packaging
 build/
@@ -87,7 +92,12 @@ temp/
 # Environment variables
 .env
 .env.local
+!.env.example
 .env.*.local
 
 # Windsurf AI
 .windsurfrules
+
+# Builds
+target/
+node_modules/

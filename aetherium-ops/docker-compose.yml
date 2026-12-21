@@ -1,0 +1,85 @@
+name: aetherium-ops
+
+services:
+  api:
+    build:
+      context: ./aetherium-api
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      AETHERIUM_BIND: 0.0.0.0:8080
+      AETHERIUM_DEV_INSECURE: "${AETHERIUM_DEV_INSECURE:-true}"
+      AETHERIUM_USERS: "${AETHERIUM_USERS:-[]}"
+      AETHERIUM_SOCLE_SPEC: /repo/socle.yaml
+      AETHERIUM_SOCLE_REPO_ROOT: /repo
+      AETHERIUM_SOCLE_DATABASE_URL: sqlite:/data/socle/socle.db?mode=rwc
+      AETHERIUM_SHINRA_DATABASE_URL: sqlite:/data/shinra/shinra_defense.db?mode=rwc
+      AETHERIUM_SHINRA_DATA_DIR: /data/shinra/honeypots
+      SHINRA_RUNTIME: "${SHINRA_RUNTIME:-docker}"
+      AETHERIUM_PROMETHEUS_URL: http://prometheus:9090
+      AETHERIUM_GRAFANA_URL: http://grafana:3000
+      AETHERIUM_ALERTMANAGER_URL: http://alertmanager:9093
+    volumes:
+      - ./:/repo:ro
+      - aetherium-data:/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      prometheus:
+        condition: service_healthy
+      grafana:
+        condition: service_healthy
+      alertmanager:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  node-exporter:
+    image: prom/node-exporter@sha256:1b4e4438faca4dd7e001dd445d161a4a2091b0fededa84093b3a8dfeae1f1be0
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2
+    restart: unless-stopped
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/rules:/etc/prometheus/rules:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:9090/-/healthy"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    restart: unless-stopped
+    volumes:
+      - ./observability/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ./observability/secrets/socle-token:/etc/alertmanager/secrets/socle-token:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:9093/-/healthy"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  grafana:
+    image: grafana/grafana@sha256:dbbc38ea21103cefb50396340cd88afec779c7e070b0a7bf5a75b4ce46651d3f
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: "${GF_ADMIN_PASSWORD:?GF_ADMIN_PASSWORD est requis}"
+      GF_SERVER_ROOT_URL: "%(protocol)s://%(domain)s:%(http_port)s/api/v1/observability/grafana/"
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+    volumes:
+      - grafana-data:/var/lib/grafana
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  aetherium-data:
+  grafana-data:

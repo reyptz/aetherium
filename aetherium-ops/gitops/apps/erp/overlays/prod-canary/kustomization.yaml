@@ -1,0 +1,22 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: erp-prod
+
+# Kustomize refuse de charger un fichier situé hors du dossier de l'overlay
+# (../../base/service.yaml) : les Services stable/canary sont donc définis ici.
+resources:
+  - service.yaml
+  - virtualservice.yaml
+  - analysis-template.yaml
+  - rollout.yaml
+  - hpa.yaml
+
+images:
+  - name: erp-app
+    newName: ghcr.io/reyptz/aetherium/erp-app
+    newTag: prod-1.0.0
+
+# Bornes d'autoscaling gérées par socle (`socle scale`).
+patches:
+  - path: socle-scaling.yaml
