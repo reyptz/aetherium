@@ -6,14 +6,31 @@ spec:
   validationFailureAction: Enforce
   background: true
   rules:
+    # Une image sans étiquette vaut « latest » : elle est refusée aussi. Une
+    # référence par digest (`image@sha256:…`) contient « : » et passe.
+    - name: require-image-tag
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+      validate:
+        message: "An image tag or digest is required"
+        pattern:
+          spec:
+            =(initContainers):
+              - image: "*:*"
+            containers:
+              - image: "*:*"
     - name: validate-image-tag
       match:
-        resources:
-          kinds:
-            - Pod
+        any:
+          - resources:
+              kinds: [Pod]
       validate:
         message: "Using 'latest' tag is not allowed"
         pattern:
           spec:
+            =(initContainers):
+              - image: "!*:latest"
             containers:
               - image: "!*:latest"

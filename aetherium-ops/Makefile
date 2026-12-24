@@ -6,7 +6,7 @@
 # `make socle-help` ou `socle --help`. Les cibles ci-dessous couvrent la
 # construction de l'outil, les contrôles locaux et le lab.
 
-.PHONY: help api-bootstrap api-up api-down api-logs socle-build socle-test socle-lint socle-validate socle-serve socle-help \
+.PHONY: help api-bootstrap api-up mongo-up api-down api-logs socle-build socle-test socle-lint socle-validate socle-serve socle-help \
 	monitoring-up monitoring-down ansible-deps ansible-site ansible-syntax security-audit \
 	cloud-validate checkov sre-check sre-apply policies-kyverno scan-trivy gitops-render clean
 
@@ -20,15 +20,16 @@ api-bootstrap: ## Crée un jeton PAT socle (alertmanager) dans le conteneur api
 	@test -f .env || (echo "Copiez .env.example vers .env." && exit 1)
 	@set -a; . ./.env; set +a; \
 		docker compose exec api socle token create --bootstrap --local \
-			--name alertmanager --subject alertmanager --teams sre --ttl 365d --json \
+			--name alertmanager --subject alertmanager --team sre --ttl 365d --output json \
 			--spec /repo/socle.yaml --database 'mongodb://mongodb:27017/aetherium?replicaSet=rs0' --repo-root /repo
-	@echo "Copiez le 'secret' affiché dans observability/secrets/socle-token puis 'make api-up'."
+	@echo "Copiez le 'secret' affiché dans SOCLE_TOKEN (.env) puis 'make api-up'."
 
 api-up: ## Démarre tous les services derrière l'unique point d'entrée aetherium-api
 	@test -f .env || (echo "Copiez .env.example vers .env puis renseignez GF_ADMIN_PASSWORD." && exit 1)
 	@set -a; . ./.env; set +a; \
 		mkdir -p observability/secrets; \
-		printf '%s' "$${SOCLE_TOKEN:-}" > observability/secrets/socle-token; \
+		touch observability/secrets/socle-token; \
+		if [ -n "$${SOCLE_TOKEN:-}" ]; then printf '%s' "$$SOCLE_TOKEN" > observability/secrets/socle-token; fi; \
 		docker compose up -d --build
 
 mongo-up: ## Démarre seulement MongoDB (replica set, 127.0.0.1:27017) pour le développement local
@@ -90,7 +91,7 @@ security-audit: ## Audit CIS en mode controle (aucune modification ; ecart = tac
 # Infrastructure (validation locale ; plan/application via socle)
 # ---------------------------------------------------------------
 cloud-validate: ## Valide toutes les stacks Terraform (AWS, Azure, GCP, OVHcloud, Scaleway)
-	for s in aws azure gcp ovh scaleway; do (cd infrastructure/$$s && terraform fmt -check -recursive && terraform init -backend=false -input=false && terraform validate) || exit 1; done
+	for s in aws azure gcp ovh scaleway; do (cd infrastructure/terraform/$$s && terraform fmt -check -recursive && terraform init -backend=false -input=false && terraform validate) || exit 1; done
 
 checkov: ## Scan de securite du module AWS avec Checkov
 	checkov -d infrastructure/terraform/aws --config-file infrastructure/terraform/aws/.checkov.yaml

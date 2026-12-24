@@ -23,6 +23,7 @@
       ansible.builtin.command: getenforce
       register: selinux_mode
       changed_when: false
+      check_mode: false
 
     - name: Mode SELinux
       debug:
@@ -35,6 +36,7 @@
       register: trivy_bin
       changed_when: false
       failed_when: false
+      check_mode: false
 
     - name: Trivy — scan de l'image (échec sur HIGH/CRITICAL)
       ansible.builtin.command: >
