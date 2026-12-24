@@ -5,12 +5,12 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
+use axum::{Extension, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use socle_core::CoreError;
@@ -26,6 +26,7 @@ use crate::auth::Authenticator;
 use crate::console;
 use crate::engine::{Engine, IncidentPatch};
 use crate::error::Error;
+use crate::extract::{Json, Path, Query};
 use crate::model::OperationFilter;
 
 #[derive(Clone)]
@@ -42,6 +43,17 @@ pub struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
+}
+
+impl ApiError {
+    /// Requête illisible (corps, chemin ou paramètres).
+    pub(crate) fn refused(status: StatusCode, message: String) -> Self {
+        Self {
+            status,
+            code: "invalid_request",
+            message,
+        }
+    }
 }
 
 impl From<Error> for ApiError {
@@ -281,6 +293,22 @@ pub async fn render_metrics(engine: &Engine) -> crate::Result<String> {
             );
         }
     }
+    let (pending, abandoned) = engine.store().count_notifications().await?;
+    let _ = writeln!(
+        out,
+        "# HELP socle_notifications Notifications non envoyées.\n# TYPE socle_notifications gauge\n\
+         socle_notifications{{state=\"pending\"}} {pending}\n\
+         socle_notifications{{state=\"abandoned\"}} {abandoned}"
+    );
+    // Ne peut que croître : une remise à zéro trahit une base restaurée ou un
+    // journal tronqué, ce que la seule vérification de la chaîne ne voit pas.
+    let head = engine.store().audit_latest(1).await?;
+    let _ = writeln!(
+        out,
+        "# HELP socle_audit_events_total Dernier numéro du journal d'audit.\n# TYPE socle_audit_events_total counter\n\
+         socle_audit_events_total {}",
+        head.first().map_or(0, |e| e.seq)
+    );
     Ok(out)
 }
 

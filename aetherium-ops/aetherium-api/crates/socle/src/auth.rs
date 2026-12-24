@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use jsonwebtoken::jwk::JwkSet;
+use jsonwebtoken::jwk::{Jwk, JwkSet};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde_json::Value;
 use socle_core::rbac::{self, Principal, PrincipalKind};
@@ -26,8 +26,14 @@ pub struct OidcConfig {
     pub subject_claim: String,
 }
 
+const KEYS_TTL: Duration = Duration::from_secs(600);
+/// Un jeton forgé porte une clé inconnue : il ne doit pas provoquer une
+/// requête au fournisseur à chaque appel.
+const REFRESH_PAUSE: Duration = Duration::from_secs(30);
+
 struct KeyCache {
     fetched: Option<Instant>,
+    attempted: Option<Instant>,
     keys: JwkSet,
 }
 
@@ -58,6 +64,7 @@ impl OidcVerifier {
                 .unwrap_or_default(),
             cache: RwLock::new(KeyCache {
                 fetched: None,
+                attempted: None,
                 keys: JwkSet { keys: Vec::new() },
             }),
         }
@@ -85,6 +92,36 @@ impl OidcVerifier {
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| Error::internal("jwks_uri absent du document de découverte OIDC"))
+    }
+
+    /// Clé de signature `kid`. Une clé déjà connue reste utilisable quand le
+    /// fournisseur ne répond pas.
+    async fn signing_key(&self, kid: &str) -> Result<Jwk> {
+        let unknown = || Error::Unauthenticated("clé de signature inconnue".into());
+        let known = {
+            let mut cache = self.cache.write().await;
+            let known = cache.keys.find(kid).cloned();
+            let recent = |at: Option<Instant>, max| at.is_some_and(|t| t.elapsed() < max);
+            if recent(cache.fetched, KEYS_TTL) && known.is_some() {
+                return known.ok_or_else(unknown);
+            }
+            if cache.fetched.is_some() && recent(cache.attempted, REFRESH_PAUSE) {
+                return known.ok_or_else(unknown);
+            }
+            cache.attempted = Some(Instant::now());
+            known
+        };
+        match self.refresh().await {
+            Ok(()) => self
+                .cache
+                .read()
+                .await
+                .keys
+                .find(kid)
+                .cloned()
+                .ok_or_else(unknown),
+            Err(e) => known.ok_or(e),
+        }
     }
 
     async fn refresh(&self) -> Result<()> {
@@ -119,21 +156,8 @@ impl OidcVerifier {
             .kid
             .clone()
             .ok_or_else(|| Error::Unauthenticated("jeton sans identifiant de clé".into()))?;
-        let stale = self
-            .cache
-            .read()
-            .await
-            .fetched
-            .is_none_or(|t| t.elapsed() > Duration::from_secs(600));
-        if stale || self.cache.read().await.keys.find(&kid).is_none() {
-            self.refresh().await?;
-        }
-        let cache = self.cache.read().await;
-        let jwk = cache
-            .keys
-            .find(&kid)
-            .ok_or_else(|| Error::Unauthenticated("clé de signature inconnue".into()))?;
-        let key = DecodingKey::from_jwk(jwk)
+        let jwk = self.signing_key(&kid).await?;
+        let key = DecodingKey::from_jwk(&jwk)
             .map_err(|_| Error::Unauthenticated("clé de signature inutilisable".into()))?;
         let mut validation = Validation::new(header.alg);
         validation.set_issuer(&[self.cfg.issuer.as_str()]);

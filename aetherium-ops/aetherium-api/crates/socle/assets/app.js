@@ -153,7 +153,6 @@ function shell(content, counts = {}) {
 async function boot() {
   state.me = await get('/whoami');
   state.spec = await get('/spec');
-  window.addEventListener('hashchange', route);
   await route();
 }
 
@@ -215,7 +214,7 @@ const OP_HEAD = ['Statut', 'Type', 'Env.', 'Objet', 'Demandeur', 'Créée'];
 async function viewOverview() {
   const o = await get('/overview');
   every(10000, async () => { if ((location.hash || '#/') === '#/') refresh(); });
-  const compliant = o.backups.filter((b) => b.rpo_compliant && (!b.drill || (!b.drill.overdue && b.drill.within_rto !== false))).length;
+  const compliant = o.backups.filter((b) => b.compliant).length;
   const kpi = (label, value, cls) => h('div', { class: `card kpi ${cls || ''}` }, h('div', { class: 'label' }, label), h('div', { class: 'value' }, value));
   return h('div', {},
     pageHead('Vue d’ensemble', `${o.platform} — état en temps réel`, h('a', { class: 'btn primary', href: '#/operations/new' }, 'Nouvelle opération')),
@@ -316,7 +315,7 @@ async function viewOperation(id) {
     every(2500, async () => {
       await loadLogs();
       const fresh = await get(`/operations/${id}`);
-      if (fresh.status !== op.status) refresh();
+      if (fresh.status !== op.status || Boolean(fresh.interruption) !== Boolean(op.interruption)) refresh();
     });
   }
   const comment = h('textarea', { placeholder: 'Commentaire (obligatoire pour un refus)' });
@@ -348,9 +347,27 @@ async function viewOperation(id) {
           canDecide ? h('div', {}, comment, h('div', { class: 'actions', style: 'margin-top:8px' },
             h('button', { class: 'btn primary', onclick: () => act('approve', { comment: comment.value }) }, 'Approuver ce plan'),
             h('button', { class: 'btn danger', onclick: () => act('reject', { comment: comment.value }) }, 'Refuser'))) : h('div', { class: 'hint' }, 'Principe des quatre yeux : une autre personne doit approuver.'),
-          op.requested_by === me || state.me?.is_admin ? h('div', { class: 'actions', style: 'margin-top:8px' }, h('button', { class: 'btn small', onclick: () => act('cancel', { reason: 'annulée depuis la console' }) }, 'Annuler l’opération')) : null) : null)),
+          op.approval_expires_at ? h('div', { class: 'hint' }, `Sans approbation, la demande expire le ${fmtDate(op.approval_expires_at)}.`) : null) : null,
+        stopControl(op, me, act))),
     card('Plan', planSteps(op.plan)),
     card('Journal d’exécution', last || op.status === 'running' ? logs : h('div', { class: 'empty' }, 'Pas encore de journal.')));
+}
+
+// Annulation avant exécution, interruption pendant.
+function stopControl(op, me, act) {
+  if (op.interruption && op.status === 'running') {
+    return h('div', { class: 'hint', style: 'margin-top:12px' }, `Interruption demandée par ${op.interruption.by} : arrêt de l’étape, puis retour arrière.`);
+  }
+  const running = op.status === 'running';
+  if (!running && !['awaiting_approval', 'queued'].includes(op.status)) return null;
+  if (op.requested_by !== me && !state.me?.is_admin) return null;
+  const reason = h('input', { placeholder: running ? 'Motif de l’interruption' : 'Motif de l’annulation' });
+  const note = op.plan.rollback.length
+    ? 'L’étape en cours est arrêtée, puis le retour arrière est exécuté.'
+    : 'Aucun retour arrière n’est prévu pour cette opération : l’état devra être vérifié.';
+  return h('div', { style: 'margin-top:14px' }, running ? h('div', { class: 'hint' }, note) : null, reason,
+    h('div', { class: 'actions', style: 'margin-top:8px' },
+      h('button', { class: `btn small ${running ? 'danger' : ''}`, onclick: () => act('cancel', { reason: reason.value.trim() }) }, running ? 'Interrompre l’opération' : 'Annuler l’opération')));
 }
 
 // ------------------------------------------------------- nouvelle opération
@@ -514,7 +531,7 @@ async function viewIncident(id) {
   const next = {
     open: [transition('acknowledged', 'Prendre en charge', 'primary'), transition('mitigated', 'Atténué'), transition('resolved', 'Résolu')],
     acknowledged: [transition('mitigated', 'Atténué', 'primary'), transition('resolved', 'Résolu')],
-    mitigated: [transition('resolved', 'Résolu', 'primary')],
+    mitigated: [transition('resolved', 'Résolu', 'primary'), transition('acknowledged', 'Rouvrir la prise en charge')],
     resolved: [transition('closed', 'Clore', 'primary'), transition('open', 'Rouvrir')],
     closed: [],
   }[i.status] || [];
@@ -631,4 +648,5 @@ async function viewTokens() {
 }
 
 // --------------------------------------------------------------- démarrage
+window.addEventListener('hashchange', () => { if (state.me) route(); });
 if (state.token) boot().catch((e) => renderLogin(e.message)); else renderLogin();

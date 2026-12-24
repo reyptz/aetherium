@@ -289,6 +289,16 @@ fn backups_restores_and_drills() {
     };
     assert!(e.args.contains(&"--kubecontext=eks-prod".to_string()));
     assert!(e.args.contains(&"--ttl=168h0m0s".to_string()));
+    let StepAction::Exec(check) = &p.verify[0].action else {
+        panic!("contrôle de la phase Velero attendu")
+    };
+    assert_eq!(check.program, "kubectl");
+    let check = check.args.join(" ");
+    assert!(check.contains("{.status.phase}=Completed"), "{check}");
+    assert!(
+        check.contains("backups.velero.io/socle-erp-k8s-"),
+        "{check}"
+    );
 
     let files = request(
         "prod",
@@ -342,6 +352,34 @@ fn backups_restores_and_drills() {
 }
 
 #[test]
+fn velero_drill_is_checked_then_always_cleaned_up() {
+    let yaml = crate::spec::tests::SAMPLE.replace(
+        "    retention: { daily: 7 }\n",
+        "    retention: { daily: 7 }\n    drill: { every: 7d }\n",
+    );
+    let spec = crate::spec::Spec::from_yaml(&yaml).expect("spec");
+    let req = request(
+        "prod",
+        Action::RestoreDrill {
+            policy: "erp-k8s".into(),
+        },
+    );
+    let mut c = ctx(&spec, &req, None, None);
+    c.snapshot = Some("socle-erp-k8s-1");
+    let p = plan(&c).expect("exercice");
+    assert_eq!((p.steps.len(), p.verify.len(), p.finally.len()), (1, 1, 1));
+    let describe = p.describe().join("\n");
+    assert!(
+        describe.contains("restores.velero.io/socle-drill-"),
+        "{describe}"
+    );
+    assert!(
+        describe.contains("[clôture 1] Nettoyage de l'exercice"),
+        "{describe}"
+    );
+}
+
+#[test]
 fn patch_and_runbook() {
     let spec = sample();
     let req = request(
@@ -358,6 +396,10 @@ fn patch_and_runbook() {
         panic!()
     };
     assert!(e.args.contains(&"playbooks/patch_rhel.yml".to_string()));
+    assert!(
+        matches!(&p.finally[0].action, StepAction::ExpireSilence { .. }),
+        "le silence est levé dès la fin, sans attendre son échéance"
+    );
 
     let rb = request(
         "prod",

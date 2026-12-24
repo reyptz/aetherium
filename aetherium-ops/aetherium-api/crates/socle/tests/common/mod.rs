@@ -111,6 +111,8 @@ impl TestClock {
 pub struct FakeRunner {
     pub executed: Mutex<Vec<String>>,
     pub fail_on: Mutex<Option<String>>,
+    /// Étape qui dure jusqu'à ce qu'un arrêt soit demandé.
+    pub hang_on: Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -129,12 +131,43 @@ impl StepRunner for FakeRunner {
         {
             return Err(format!("échec simulé sur « {} »", step.name));
         }
+        let hangs = self
+            .hang_on
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|p| step.name.contains(p));
+        if hangs {
+            ctx.stop.stopped().await;
+            return Err("étape arrêtée".into());
+        }
         let mut data = BTreeMap::new();
         if let StepAction::TfPlanGuard { .. } = step.action {
             data.insert("tf_plan_summary".into(), serde_json::json!("f".repeat(64)));
             data.insert("tf_changes".into(), serde_json::json!(3));
         }
         Ok(data)
+    }
+}
+
+impl FakeRunner {
+    pub fn ran(&self, pattern: &str) -> bool {
+        self.executed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains(pattern))
+    }
+
+    /// Attend que l'étape soit lancée.
+    pub async fn wait_for(&self, pattern: &str) {
+        for _ in 0..500 {
+            if self.ran(pattern) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("étape « {pattern} » jamais lancée");
     }
 }
 
@@ -158,17 +191,24 @@ pub async fn test_store(_dir: &std::path::Path) -> Store {
 }
 
 pub async fn harness() -> Harness {
+    harness_with(SPEC, |_| {}).await
+}
+
+pub async fn harness_with(spec: &str, tune: impl FnOnce(&mut EngineConfig)) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let store = test_store(dir.path()).await;
     let runner = Arc::new(FakeRunner::default());
     let clock = TestClock::new();
     let c = clock.clone();
+    let mut cfg = EngineConfig::new(dir.path().to_path_buf());
+    cfg.supervision = std::time::Duration::from_millis(50);
+    tune(&mut cfg);
     let engine = Engine::new(
-        Spec::from_yaml(SPEC).unwrap(),
+        Spec::from_yaml(spec).unwrap(),
         None,
         store,
         runner.clone(),
-        EngineConfig::new(dir.path().to_path_buf()),
+        cfg,
     )
     .with_clock(Arc::new(move || c.now()));
     Harness {

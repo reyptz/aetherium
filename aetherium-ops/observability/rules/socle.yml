@@ -48,3 +48,22 @@ groups:
           service: socle
         annotations:
           summary: "{{ $value }} opération(s) en attente d'approbation depuis plus de 4 h"
+
+      - alert: NotificationsSocleBloquees
+        expr: socle_notifications{state="pending"} > 0
+        for: 30m
+        labels:
+          severity: warning
+          service: socle
+        annotations:
+          summary: "{{ $value }} notification(s) socle non envoyée(s) depuis plus de 30 minutes"
+          description: "Une messagerie refuse les messages : adresse du webhook, clé ou réseau. Les envois sont réessayés pendant 24 h."
+
+      - alert: JournalAuditTronque
+        expr: resets(socle_audit_events_total[1h]) > 0
+        labels:
+          severity: critical
+          service: socle
+        annotations:
+          summary: "Le journal d'audit de socle a reculé"
+          description: "Base restaurée ou événements supprimés : comparer avec le dernier export du journal."

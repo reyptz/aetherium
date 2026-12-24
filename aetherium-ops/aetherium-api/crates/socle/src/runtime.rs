@@ -10,12 +10,18 @@ use tokio::task::JoinHandle;
 use crate::engine::Engine;
 
 const WORKER_PAUSE: Duration = Duration::from_secs(2);
+const NOTIFIER_PAUSE: Duration = Duration::from_secs(15);
 const SCHEDULER_PAUSE: Duration = Duration::from_secs(30);
 
 /// Délai laissé aux opérations en cours lors d'un arrêt.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(300);
 
+/// Dernier envoi des notifications avant l'arrêt ; le reste est repris au
+/// prochain démarrage, ou par une autre instance.
+const FINAL_DELIVERY: Duration = Duration::from_secs(10);
+
 pub struct Workers {
+    engine: Arc<Engine>,
     stop: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -28,9 +34,11 @@ impl Workers {
             .map(|_| tokio::spawn(execute(Arc::clone(engine), stopped.clone())))
             .collect();
         if scheduler {
-            tasks.push(tokio::spawn(schedule(Arc::clone(engine), stopped)));
+            tasks.push(tokio::spawn(schedule(Arc::clone(engine), stopped.clone())));
         }
+        tasks.push(tokio::spawn(notify(Arc::clone(engine), stopped)));
         Self {
+            engine: Arc::clone(engine),
             stop,
             tasks: Mutex::new(tasks),
         }
@@ -50,6 +58,7 @@ impl Workers {
             for task in self.tasks.lock().await.drain(..) {
                 let _ = task.await;
             }
+            deliver_remaining(&self.engine).await;
         };
         tokio::select! {
             () = running => {}
@@ -59,6 +68,28 @@ impl Workers {
             () = shutdown_signal() => {
                 tracing::warn!("second signal : arrêt immédiat, opérations en cours abandonnées");
             }
+        }
+    }
+}
+
+/// Envoie ce qui attend encore, sans retenir l'arrêt au-delà de quelques
+/// secondes.
+pub async fn deliver_remaining(engine: &Engine) {
+    match tokio::time::timeout(FINAL_DELIVERY, engine.deliver_notifications()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => tracing::warn!("envoi des dernières notifications : {e}"),
+        Err(_) => tracing::warn!("notifications encore en attente : elles seront reprises"),
+    }
+}
+
+async fn notify(engine: Arc<Engine>, mut stop: watch::Receiver<bool>) {
+    while !*stop.borrow() {
+        if let Err(e) = engine.deliver_notifications().await {
+            tracing::error!("envoi des notifications : {e}");
+        }
+        tokio::select! {
+            () = engine.outbox.notified() => {}
+            () = pause(NOTIFIER_PAUSE, &mut stop) => {}
         }
     }
 }

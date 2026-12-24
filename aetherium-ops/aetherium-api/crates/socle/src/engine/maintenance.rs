@@ -99,7 +99,7 @@ impl Engine {
         );
         e.environment = Some(environment.into());
         e.text = window.reason.clone();
-        self.notify(e);
+        self.notify(e).await;
         Ok(window)
     }
 
@@ -152,7 +152,7 @@ impl Engine {
             format!("Fin de maintenance en {}", window.environment),
         );
         e.environment = Some(window.environment.clone());
-        self.notify(e);
+        self.notify(e).await;
         Ok(window)
     }
 

@@ -117,6 +117,11 @@ async fn public_endpoints_and_security_headers() {
     assert_eq!(s, StatusCode::OK);
     let text = String::from_utf8_lossy(&body);
     assert!(text.contains("socle_build_info") && text.contains("socle_backup_rpo_compliant"));
+    assert!(
+        text.contains("socle_notifications{state=\"pending\"} 0"),
+        "{text}"
+    );
+    assert!(text.contains("\nsocle_audit_events_total "), "{text}");
 }
 
 #[tokio::test]
@@ -279,4 +284,93 @@ async fn incidents_over_http() {
     .await;
     assert_eq!(s, StatusCode::OK);
     assert!(String::from_utf8_lossy(&body).starts_with("# Postmortem"));
+}
+
+#[tokio::test]
+async fn refusals_follow_the_error_format() {
+    let a = api().await;
+    let requests = [
+        (
+            "POST",
+            "/api/v1/operations",
+            "{oups",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "POST",
+            "/api/v1/operations",
+            "{}",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "GET",
+            "/api/v1/audit?limit=beaucoup",
+            "",
+            StatusCode::BAD_REQUEST,
+        ),
+        // Le corps est facultatif, mais pas illisible.
+        (
+            "POST",
+            "/api/v1/operations/x/cancel",
+            "{oups",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "POST",
+            "/api/v1/operations/x/cancel",
+            "",
+            StatusCode::NOT_FOUND,
+        ),
+    ];
+    for (method, uri, body, expected) in requests {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {}", a.admin));
+        if !body.is_empty() {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+        }
+        let response = a
+            .app
+            .clone()
+            .oneshot(request.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{method} {uri} {body}");
+        let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(error["error"]["message"].is_string(), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn forged_tokens_do_not_flood_the_identity_provider() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = axum::Router::new().route(
+        "/jwks",
+        axum::routing::get({
+            let calls = Arc::clone(&calls);
+            move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                axum::Json(json!({"keys": []}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let verifier = socle::auth::OidcVerifier::new(socle::auth::OidcConfig {
+        issuer: "https://idp.example".into(),
+        audience: "socle".into(),
+        jwks_url: Some(url),
+        groups_claim: "groups".into(),
+        subject_claim: "email".into(),
+    });
+    // {"alg":"RS256","kid":"k"}
+    let token = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsifQ.e30.AA";
+    for _ in 0..5 {
+        assert!(verifier.verify(token).await.is_err());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
