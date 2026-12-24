@@ -408,7 +408,9 @@ fn users_from_env(
             if !bind.ip().is_loopback() && !dev_insecure {
                 bail!(
                     "le compte d'exemple « {name} » (mot de passe public) est refusé quand l'API \
-                     écoute sur {bind} : changez son mot de passe dans AETHERIUM_USERS"
+                     écoute sur {bind} : mettez AETHERIUM_BIND=127.0.0.1:{} pour un usage local, \
+                     ou changez son mot de passe dans AETHERIUM_USERS pour l'exposer",
+                    bind.port()
                 );
             }
             tracing::warn!(
@@ -636,7 +638,9 @@ mod tests {
         ];
         assert!(load(&base).is_ok());
         let exposed = [&base[..], &[("AETHERIUM_BIND", "0.0.0.0:8080")]].concat();
-        assert!(refusal(&exposed).contains("compte d'exemple"));
+        let message = refusal(&exposed);
+        assert!(message.contains("compte d'exemple"));
+        assert!(message.contains("AETHERIUM_BIND=127.0.0.1:8080"));
         // docker compose écoute sur 0.0.0.0 dans le conteneur : choix explicite.
         let dev = [&exposed[..], &[("AETHERIUM_DEV_INSECURE", "true")]].concat();
         assert!(load(&dev).is_ok());
