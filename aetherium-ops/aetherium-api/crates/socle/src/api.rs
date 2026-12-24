@@ -212,6 +212,14 @@ fn esc(label: &str) -> String {
 }
 
 async fn metrics(State(s): State<AppState>) -> ApiResult<Response> {
+    let body = render_metrics(&s.engine).await?;
+    Ok(([(header::CONTENT_TYPE, METRICS_CONTENT_TYPE)], body).into_response())
+}
+
+pub const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// Métriques du moteur au format texte de Prometheus.
+pub async fn render_metrics(engine: &Engine) -> crate::Result<String> {
     let system = Principal::system("metrics");
     let mut out = String::new();
     let _ = writeln!(
@@ -227,14 +235,14 @@ async fn metrics(State(s): State<AppState>) -> ApiResult<Response> {
         out,
         "# HELP socle_operations Opérations par statut.\n# TYPE socle_operations gauge"
     );
-    for (status, n) in s.engine.store().count_operations_by_status().await? {
+    for (status, n) in engine.store().count_operations_by_status().await? {
         let _ = writeln!(out, "socle_operations{{status=\"{}\"}} {n}", esc(&status));
     }
     let _ = writeln!(
         out,
         "# HELP socle_incidents_open Incidents actifs par gravité.\n# TYPE socle_incidents_open gauge"
     );
-    let incidents = s.engine.store().list_incidents(true, 500).await?;
+    let incidents = engine.store().list_incidents(true, 500).await?;
     for sev in ["sev1", "sev2", "sev3", "sev4"] {
         let n = incidents
             .iter()
@@ -248,7 +256,7 @@ async fn metrics(State(s): State<AppState>) -> ApiResult<Response> {
          # HELP socle_backup_last_success_age_seconds Âge de la dernière sauvegarde réussie.\n# TYPE socle_backup_last_success_age_seconds gauge\n\
          # HELP socle_backup_drill_within_rto 1 si le dernier exercice a tenu le RTO.\n# TYPE socle_backup_drill_within_rto gauge"
     );
-    for b in s.engine.backup_statuses(&system).await? {
+    for b in engine.backup_statuses(&system).await? {
         let labels = format!(
             "policy=\"{}\",environment=\"{}\"",
             esc(&b.policy),
@@ -273,14 +281,7 @@ async fn metrics(State(s): State<AppState>) -> ApiResult<Response> {
             );
         }
     }
-    Ok((
-        [(
-            header::CONTENT_TYPE,
-            "text/plain; version=0.0.4; charset=utf-8",
-        )],
-        out,
-    )
-        .into_response())
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------

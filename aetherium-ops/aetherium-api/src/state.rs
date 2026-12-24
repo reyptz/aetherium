@@ -1,12 +1,19 @@
-use std::sync::Arc;
+use std::future::Future;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::Context;
 use axum::Router;
+use socle::runtime::Workers;
 
 use crate::config::{Config, SocleConfig, UpstreamConfig};
+use crate::login_guard::LoginGuard;
 use crate::oidc::OidcClient;
 use crate::shinra;
+
+/// Attente entre deux essais de démarrage d'un moteur.
+const FIRST_RETRY: Duration = Duration::from_secs(5);
+const MAX_RETRY: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpstreamKind {
@@ -29,11 +36,24 @@ impl UpstreamKind {
     }
 }
 
-/// Moteur socle embarqué : spec, magasin, routeur API et workers.
+/// Moteur socle embarqué : spec, magasin, routeur API et exécutants.
 pub struct SocleRuntime {
-    #[allow(dead_code)]
     pub engine: Arc<socle::engine::Engine>,
     pub api: Router<()>,
+    workers: Workers,
+}
+
+/// Moteur Shinra embarqué.
+pub struct ShinraRuntime {
+    pub engine: Arc<shinra::ShinraState>,
+    pub api: Router<()>,
+}
+
+/// Moteurs embarqués. Chacun est absent tant qu'il n'a pas démarré.
+#[derive(Default)]
+struct Engines {
+    socle: OnceLock<SocleRuntime>,
+    shinra: OnceLock<ShinraRuntime>,
 }
 
 #[derive(Clone)]
@@ -41,8 +61,8 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub http: reqwest::Client,
     pub oidc: Option<Arc<OidcClient>>,
-    pub socle: Option<Arc<SocleRuntime>>,
-    pub shinra: Option<Arc<shinra::ShinraState>>,
+    pub login_guard: Arc<LoginGuard>,
+    engines: Arc<Engines>,
 }
 
 impl AppState {
@@ -50,40 +70,108 @@ impl AppState {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(60))
+            // Une redirection revient au client : la suivre enverrait le jeton
+            // du serveur vers une adresse choisie par l'amont.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        let oidc = config.oidc.clone().map(OidcClient::new).map(Arc::new);
+            .context("client HTTP")?;
+        let oidc = config
+            .oidc
+            .clone()
+            .map(OidcClient::new)
+            .transpose()?
+            .map(Arc::new);
         Ok(Self {
+            login_guard: Arc::new(LoginGuard::new(config.login)),
             config: Arc::new(config),
             http,
             oidc,
-            socle: None,
-            shinra: None,
+            engines: Arc::default(),
         })
     }
 
-    /// Démarre les moteurs embarqués (socle si `socle.yaml` est présent,
-    /// shinra dès que MongoDB est configuré). Les erreurs sont journalisées sans interrompre la
-    /// passerelle.
-    pub async fn init_engines(&mut self) {
-        if let Some(socle_cfg) = self.config.socle.clone() {
-            match build_socle(&socle_cfg, &self.config.jwt_secret).await {
-                Ok(runtime) => {
-                    tracing::info!("moteur socle embarqué démarré");
-                    self.socle = Some(Arc::new(runtime));
-                }
-                Err(e) => tracing::error!("moteur socle embarqué indisponible : {e:#}"),
+    pub fn socle(&self) -> Option<&SocleRuntime> {
+        self.engines.socle.get()
+    }
+
+    pub fn shinra(&self) -> Option<&ShinraRuntime> {
+        self.engines.shinra.get()
+    }
+
+    /// Démarre les moteurs embarqués configurés : socle si une spec est
+    /// présente, Shinra dès que MongoDB est configuré. Un échec (MongoDB pas
+    /// encore prêt, spec invalide) ne bloque pas la passerelle : le démarrage
+    /// est retenté en arrière-plan.
+    pub async fn start_engines(&self) {
+        let socle = start("socle", self.clone(), |state| async move {
+            let Some(config) = &state.config.socle else {
+                return Ok(());
+            };
+            let runtime = build_socle(config, &state.config.jwt_secret).await?;
+            let _ = state.engines.socle.set(runtime);
+            tracing::info!("moteur socle démarré");
+            Ok(())
+        });
+        let shinra = start("shinra", self.clone(), |state| async move {
+            if state.config.mongodb_url.is_none() {
+                return Ok(());
             }
-        }
-        if self.config.mongodb_url.is_none() {
-            return;
-        }
-        match shinra::ShinraState::new(Arc::clone(&self.config)).await {
-            Ok(state) => {
-                tracing::info!("moteur shinra embarqué démarré");
-                self.shinra = Some(Arc::new(state));
+            let engine = Arc::new(shinra::ShinraState::new(&state.config).await?);
+            let api = shinra::router().with_state(Arc::clone(&engine));
+            let _ = state.engines.shinra.set(ShinraRuntime { engine, api });
+            tracing::info!("moteur shinra démarré");
+            Ok(())
+        });
+        tokio::join!(socle, shinra);
+    }
+
+    /// Moteurs configurés mais pas encore démarrés.
+    pub fn missing_engines(&self) -> Vec<&'static str> {
+        let expected = [
+            ("socle", self.config.socle.is_some(), self.socle().is_some()),
+            (
+                "shinra",
+                self.config.mongodb_url.is_some(),
+                self.shinra().is_some(),
+            ),
+        ];
+        expected
+            .into_iter()
+            .filter(|(_, configured, started)| *configured && !*started)
+            .map(|(name, _, _)| name)
+            .collect()
+    }
+
+    /// `None` si MongoDB n'est pas configuré, sinon s'il répond.
+    pub async fn mongodb_up(&self) -> Option<bool> {
+        self.config.mongodb_url.as_ref()?;
+        let ping = async {
+            if let Some(shinra) = self.shinra() {
+                return shinra.engine.ping().await;
             }
-            Err(e) => tracing::error!("moteur shinra embarqué indisponible : {e:#}"),
+            match self.socle() {
+                Some(socle) => socle.engine.store().ping().await.is_ok(),
+                None => false,
+            }
+        };
+        Some(
+            tokio::time::timeout(Duration::from_secs(2), ping)
+                .await
+                .unwrap_or(false),
+        )
+    }
+
+    /// Plus aucune opération socle n'est démarrée.
+    pub fn stop_accepting_work(&self) {
+        if let Some(socle) = self.socle() {
+            socle.workers.request_stop();
+        }
+    }
+
+    /// Attend la fin des opérations socle en cours.
+    pub async fn finish_work(&self) {
+        if let Some(socle) = self.socle() {
+            socle.workers.finish().await;
         }
     }
 
@@ -96,6 +184,30 @@ impl AppState {
             UpstreamKind::Alertmanager => self.config.alertmanager.as_ref(),
         }
     }
+}
+
+/// Premier essai attendu par l'appelant ; en cas d'échec, les suivants ont
+/// lieu en arrière-plan, de plus en plus espacés.
+async fn start<F, Fut>(name: &'static str, state: AppState, attempt: F)
+where
+    F: Fn(AppState) -> Fut + Send + 'static,
+    Fut: Future<Output = anyhow::Result<()>> + Send,
+{
+    let Err(error) = attempt(state.clone()).await else {
+        return;
+    };
+    tracing::error!("moteur {name} indisponible, nouvel essai en arrière-plan : {error:#}");
+    tokio::spawn(async move {
+        let mut delay = FIRST_RETRY;
+        loop {
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(MAX_RETRY);
+            match attempt(state.clone()).await {
+                Ok(()) => return,
+                Err(error) => tracing::error!("moteur {name} toujours indisponible : {error:#}"),
+            }
+        }
+    });
 }
 
 async fn build_socle(cfg: &SocleConfig, jwt_secret: &str) -> anyhow::Result<SocleRuntime> {
@@ -122,40 +234,16 @@ async fn build_socle(cfg: &SocleConfig, jwt_secret: &str) -> anyhow::Result<Socl
         runner,
         engine_cfg,
     ));
-
-    // Workers d'exécution des opérations.
-    for _ in 0..cfg.workers {
-        let engine = Arc::clone(&engine);
-        tokio::spawn(async move {
-            loop {
-                match engine.run_next().await {
-                    Ok(Some(_)) => continue,
-                    Ok(None) => {}
-                    Err(e) => tracing::error!("worker socle : {e}"),
-                }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            }
-        });
-    }
-    if !cfg.no_scheduler {
-        let engine = Arc::clone(&engine);
-        tokio::spawn(async move {
-            loop {
-                if let Err(e) = engine.scheduler_tick().await {
-                    tracing::error!("ordonnanceur socle : {e}");
-                }
-                tokio::time::sleep(Duration::from_secs(30)).await;
-            }
-        });
-    }
-
-    let auth = Arc::new(
-        socle::auth::Authenticator::new(Arc::clone(&engine), None)
-            .with_gateway_jwt(jwt_secret.to_string()),
-    );
+    let auth = socle::auth::Authenticator::new(Arc::clone(&engine), None)
+        .with_gateway_jwt(jwt_secret.to_string(), cfg.role_teams.clone());
     let api = socle::api::api_router(socle::api::AppState {
         engine: Arc::clone(&engine),
-        auth,
+        auth: Arc::new(auth),
     });
-    Ok(SocleRuntime { engine, api })
+    let workers = Workers::spawn(&engine, cfg.workers, !cfg.no_scheduler);
+    Ok(SocleRuntime {
+        engine,
+        api,
+        workers,
+    })
 }

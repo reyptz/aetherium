@@ -3,6 +3,7 @@
 //! fournisseur. Les groupes du jeton OIDC sont mappés sur les équipes de
 //! `socle.yaml`, qui portent les rôles.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -178,9 +179,23 @@ pub struct Authenticator {
     /// acceptés et leurs `roles` servent de groupes IdP pour résoudre les
     /// équipes déclarées dans `socle.yaml`.
     gateway_secret: Option<String>,
-    /// Correspondance rôles JWT → équipes socle
-    /// (`AETHERIUM_SOCLE_ROLE_TEAMS`, JSON `{"admin": ["platform"]}`).
-    gateway_role_teams: std::collections::BTreeMap<String, Vec<String>>,
+    gateway_role_teams: RoleTeams,
+}
+
+/// Rôles des jetons de la passerelle → équipes de `socle.yaml`.
+pub type RoleTeams = BTreeMap<String, Vec<String>>;
+
+fn default_role_teams() -> RoleTeams {
+    [
+        ("admin", "platform"),
+        ("operator", "sre"),
+        ("approver", "sre"),
+        ("deployer", "secops"),
+        ("viewer", "audit"),
+    ]
+    .into_iter()
+    .map(|(role, team)| (role.to_string(), vec![team.to_string()]))
+    .collect()
 }
 
 impl Authenticator {
@@ -189,22 +204,16 @@ impl Authenticator {
             engine,
             oidc: oidc.map(OidcVerifier::new),
             gateway_secret: None,
-            gateway_role_teams: Default::default(),
+            gateway_role_teams: RoleTeams::new(),
         }
     }
 
+    /// Accepte aussi les jetons de console signés avec `secret`. `role_teams`
+    /// remplace la correspondance par défaut entre rôles et équipes.
     #[must_use]
-    pub fn with_gateway_jwt(mut self, secret: String) -> Self {
+    pub fn with_gateway_jwt(mut self, secret: String, role_teams: Option<RoleTeams>) -> Self {
         self.gateway_secret = Some(secret);
-        self.gateway_role_teams = std::env::var("AETHERIUM_SOCLE_ROLE_TEAMS")
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_else(|| {
-                serde_json::from_str(
-                    r#"{"admin":["platform"],"operator":["sre"],"approver":["sre"],"deployer":["secops"],"viewer":["audit"]}"#,
-                )
-                .unwrap_or_default()
-            });
+        self.gateway_role_teams = role_teams.unwrap_or_else(default_role_teams);
         self
     }
 

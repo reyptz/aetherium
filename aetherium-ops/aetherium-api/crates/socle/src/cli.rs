@@ -23,13 +23,13 @@ use socle_core::operation::{
 use socle_core::rbac::{Principal, PrincipalKind};
 use socle_core::release::{Evidence, NewRelease, Release, VulnSummary};
 use socle_core::spec::Spec;
-use tokio::sync::watch;
 
 use crate::api::{self, AppState};
 use crate::auth::{Authenticator, OidcConfig};
 use crate::engine::{Engine, EngineConfig, IncidentPatch};
 use crate::executor::ProcessRunner;
 use crate::model::{LogLine, OperationFilter};
+use crate::runtime::{self, Workers};
 use crate::store::Store;
 
 // ---------------------------------------------------------------------------
@@ -669,38 +669,7 @@ async fn serve(g: &Global, a: ServeArgs) -> anyhow::Result<()> {
     });
     let auth = Arc::new(Authenticator::new(Arc::clone(&engine), oidc));
 
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let mut tasks = Vec::new();
-    for _ in 0..a.workers.max(1) {
-        let (engine, mut stop) = (Arc::clone(&engine), stop_rx.clone());
-        tasks.push(tokio::spawn(async move {
-            while !*stop.borrow() {
-                match engine.run_next().await {
-                    Ok(Some(_)) => continue,
-                    Ok(None) => {}
-                    Err(e) => tracing::error!("worker : {e}"),
-                }
-                tokio::select! {
-                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
-                    _ = stop.changed() => {}
-                }
-            }
-        }));
-    }
-    if !a.no_scheduler {
-        let (engine, mut stop) = (Arc::clone(&engine), stop_rx.clone());
-        tasks.push(tokio::spawn(async move {
-            while !*stop.borrow() {
-                if let Err(e) = engine.scheduler_tick().await {
-                    tracing::error!("ordonnanceur : {e}");
-                }
-                tokio::select! {
-                    () = tokio::time::sleep(Duration::from_secs(30)) => {}
-                    _ = stop.changed() => {}
-                }
-            }
-        }));
-    }
+    let workers = Arc::new(Workers::spawn(&engine, a.workers, !a.no_scheduler));
 
     let app = api::router(AppState {
         engine: Arc::clone(&engine),
@@ -717,39 +686,17 @@ async fn serve(g: &Global, a: ServeArgs) -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION")
     );
     axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            tracing::info!("arrêt demandé : fin des opérations en cours…");
-            let _ = stop_tx.send(true);
+        .with_graceful_shutdown({
+            let workers = Arc::clone(&workers);
+            async move {
+                runtime::shutdown_signal().await;
+                tracing::info!("arrêt demandé : fin des opérations en cours…");
+                workers.request_stop();
+            }
         })
         .await?;
-    let _ = tokio::time::timeout(Duration::from_secs(300), futures_join(tasks)).await;
+    workers.finish().await;
     Ok(())
-}
-
-async fn futures_join(tasks: Vec<tokio::task::JoinHandle<()>>) {
-    for t in tasks {
-        let _ = t.await;
-    }
-}
-
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let term = async {
-        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            s.recv().await;
-        }
-    };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
-    tokio::select! {
-        () = ctrl_c => {}
-        () = term => {}
-    }
 }
 
 // ---------------------------------------------------------------------------
