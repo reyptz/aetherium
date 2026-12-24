@@ -166,17 +166,17 @@ export function ShinraRag({ token }) {
         <div className="card p-5">
           <div className="text-[11px] font-medium uppercase tracking-wider text-ink-3">Vecteurs indexés</div>
           <div className="mt-1.5 text-[26px] font-semibold tnum text-ink">
-            {stats?.total_vectors ?? stats?.count ?? stats?.artifacts ?? '—'}
+            {stats?.total_vectors ?? '—'}
           </div>
         </div>
         <div className="card p-5">
           <div className="text-[11px] font-medium uppercase tracking-wider text-ink-3">Modèle</div>
-          <div className="mono mt-1.5 text-[16px] font-semibold text-ink">{stats?.model || 'tfidf-local'}</div>
+          <div className="mono mt-1.5 text-[16px] font-semibold text-ink">{stats?.model || '—'}</div>
         </div>
         <div className="card flex items-center justify-between p-5">
           <div>
             <div className="text-[11px] font-medium uppercase tracking-wider text-ink-3">État index</div>
-            <div className="mt-1.5"><StatusBadge status={stats ? 'ok' : 'neutral'} label={stats?.status || 'prêt'} /></div>
+            <div className="mt-1.5"><StatusBadge status={stats ? 'ok' : 'neutral'} label={stats ? 'Disponible' : 'Inconnu'} /></div>
           </div>
           <button type="button" className="btn btn-sm btn-danger" onClick={() => setConfirmClear(true)}>
             Purger
@@ -293,7 +293,7 @@ export function ShinraRag({ token }) {
           <form className="mt-4 flex flex-wrap items-end gap-2 border-t border-hairline pt-4" onSubmit={deleteVector}>
             <div className="min-w-0 flex-1">
               <Field label="Supprimer par ID">
-                <input className="mono" value={deleteId} onChange={(e) => setDeleteId(e.target.value)} placeholder="vec-…" />
+                <input className="mono" value={deleteId} onChange={(e) => setDeleteId(e.target.value)} placeholder="art-…" />
               </Field>
             </div>
             <button type="submit" className="btn btn-danger" disabled={busy || !deleteId.trim()}>
@@ -317,9 +317,22 @@ export function ShinraRag({ token }) {
   )
 }
 
+function fmtBytes(value) {
+  if (value == null) return '—'
+  const units = ['o', 'Kio', 'Mio', 'Gio', 'Tio']
+  let size = Number(value)
+  let unit = 0
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024
+    unit += 1
+  }
+  return `${size.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`
+}
+
 export function ShinraContainers({ token }) {
   const [containers, setContainers] = useState(null)
   const [selected, setSelected] = useState(null)
+  const [confirmCleanup, setConfirmCleanup] = useState(false)
   const [stats, setStats] = useState(null)
   const [logs, setLogs] = useState('')
   const [maxAge, setMaxAge] = useState('24')
@@ -348,17 +361,17 @@ export function ShinraContainers({ token }) {
     setStats(null)
     setLogs('')
     setError('')
-    const id = cnt.id || cnt.container_id
-    try {
-      const [s, l] = await Promise.allSettled([
-        api(`/v1/shinra/containers/${encodeURIComponent(id)}/stats`, { token }),
-        api(`/v1/shinra/containers/${encodeURIComponent(id)}/logs?tail=100`, { token }),
-      ])
-      if (s.status === 'fulfilled') setStats(s.value)
-      if (l.status === 'fulfilled') setLogs(typeof l.value?.logs === 'string' ? l.value.logs : JSON.stringify(l.value, null, 2))
-    } catch (err) {
-      setError(err.message)
-    }
+    const id = cnt.id
+    const [s, l] = await Promise.allSettled([
+      api(`/v1/shinra/containers/${encodeURIComponent(id)}/stats`, { token }),
+      api(`/v1/shinra/containers/${encodeURIComponent(id)}/logs?tail=100`, { token }),
+    ])
+    if (s.status === 'fulfilled') setStats(s.value)
+    if (l.status === 'fulfilled') setLogs(l.value?.logs || '')
+    const errors = []
+    if (s.status === 'rejected') errors.push(`mesures : ${s.reason.message}`)
+    if (l.status === 'rejected') errors.push(`journal : ${l.reason.message}`)
+    setError(errors.join(' · '))
   }
 
   async function cleanup() {
@@ -371,12 +384,13 @@ export function ShinraContainers({ token }) {
         body: {},
         token,
       })
-      setMessage(`Nettoyage terminé — ${res?.removed ?? 0} conteneur(s) supprimé(s).`)
+      setMessage(`Nettoyage terminé — ${res.removed} conteneur(s) supprimé(s), ${res.kept} conservé(s).`)
       load()
     } catch (err) {
       setError(err.message)
     } finally {
       setBusy(false)
+      setConfirmCleanup(false)
     }
   }
 
@@ -394,7 +408,7 @@ export function ShinraContainers({ token }) {
             aria-label="Âge maximum en heures"
           />
           <span className="text-[12.5px] text-ink-2">h</span>
-          <button type="button" className="btn btn-danger" disabled={busy} onClick={cleanup}>
+          <button type="button" className="btn btn-danger" disabled={busy} onClick={() => setConfirmCleanup(true)}>
             Nettoyer les anciens
           </button>
         </div>
@@ -428,7 +442,7 @@ export function ShinraContainers({ token }) {
                       <td className="mono text-[12px] text-ink-3">{String(id).slice(0, 14)}</td>
                       <td><strong className="font-semibold text-ink">{c.name || id}</strong></td>
                       <td className="mono text-[12px] text-ink-2">{c.image || '—'}</td>
-                      <td><StatusBadge status={c.status || 'running'} /></td>
+                      <td><StatusBadge status={c.status} /></td>
                       <td>
                         <div className="flex justify-end">
                           <button type="button" className="btn btn-sm btn-ghost" onClick={() => inspect(c)}>
@@ -453,9 +467,19 @@ export function ShinraContainers({ token }) {
         >
           <div className="grid gap-4">
             {stats ? (
-              <div className="log-terminal">
-                <pre className="log-pre max-h-[140px] whitespace-pre-wrap">{JSON.stringify(stats, null, 2)}</pre>
-              </div>
+              <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-hairline bg-hairline sm:grid-cols-4">
+                {[
+                  ['Processeur', stats.cpu_percent != null ? `${stats.cpu_percent.toFixed(1)} %` : '—'],
+                  ['Mémoire', `${fmtBytes(stats.memory_bytes)} / ${fmtBytes(stats.memory_limit_bytes)}`],
+                  ['Réseau reçu / émis', `${fmtBytes(stats.network_rx_bytes)} / ${fmtBytes(stats.network_tx_bytes)}`],
+                  ['Processus', stats.processes ?? '—'],
+                ].map(([label, value]) => (
+                  <div key={label} className="bg-surface p-3">
+                    <dt className="text-[11px] uppercase tracking-wider text-ink-3">{label}</dt>
+                    <dd className="tnum text-[13px] font-medium text-ink">{value}</dd>
+                  </div>
+                ))}
+              </dl>
             ) : null}
             <div>
               <div className="mb-1.5 text-[11px] font-medium uppercase tracking-wider text-ink-3">Logs (tail 100)</div>
@@ -466,6 +490,17 @@ export function ShinraContainers({ token }) {
           </div>
         </Surface>
       ) : null}
+
+      <ConfirmDialog
+        open={confirmCleanup}
+        title={`Supprimer les leurres de plus de ${maxAge || 24} h ?`}
+        description="Les conteneurs créés par Shinra depuis plus longtemps sont arrêtés et supprimés. Les autres conteneurs de l’hôte ne sont pas touchés."
+        confirmLabel="Supprimer"
+        tone="danger"
+        busy={busy}
+        onConfirm={cleanup}
+        onCancel={() => setConfirmCleanup(false)}
+      />
     </div>
   )
 }

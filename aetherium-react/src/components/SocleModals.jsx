@@ -1,36 +1,13 @@
-import { useEffect, useMemo, useState } from 'react'
-import { api, asArray, fmtDate } from '../api'
-import { ErrorBanner, Field, Spinner, StatusBadge } from './ui'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { api, asArray, fmtDate, fmtRelative, isActiveStatus } from '../api'
+import { ACTION_LABELS, approvalText, isStoppable, opEnvironment, opKind, opSubject } from '../operations'
+import { ErrorBanner, Field, NoticeBanner, Spinner, StatusBadge } from './ui'
 
-function opKind(op) {
-  return op?.request?.action?.kind || op?.kind || 'opération'
-}
-
-function opSubject(op) {
-  const action = op?.request?.action || {}
-  return action.service || action.subject || action.stack || action.policy || action.target || action.runbook || op?.id || '—'
-}
-
-function opEnvironment(op) {
-  return op?.request?.environment || op?.environment || '—'
-}
+const LOG_PAGE = 500
 
 function releaseLabel(release) {
   return `${release.version || release.id} · ${release.digest ? release.digest.slice(0, 19) : release.id}`
 }
-
-const ACTION_KINDS = [
-  { id: 'deploy', label: 'Déployer', needs: 'service' },
-  { id: 'rollback', label: 'Rollback', needs: 'service' },
-  { id: 'scale', label: 'Scale', needs: 'service' },
-  { id: 'infra_plan', label: "Plan d'infrastructure", needs: 'stack' },
-  { id: 'infra_apply', label: "Appliquer l'infrastructure", needs: 'infra_apply' },
-  { id: 'backup', label: 'Sauvegarde', needs: 'policy' },
-  { id: 'restore', label: 'Restauration', needs: 'restore' },
-  { id: 'restore_drill', label: 'Exercice de restauration', needs: 'policy' },
-  { id: 'patch', label: 'Correctifs', needs: 'target' },
-  { id: 'runbook', label: 'Runbook', needs: 'runbook' },
-]
 
 const SERVICE_KINDS = ['deploy', 'rollback', 'scale']
 const POLICY_KINDS = ['backup', 'restore', 'restore_drill']
@@ -40,6 +17,80 @@ function Kv({ label, children, wide = false }) {
     <div className={`grid content-start gap-1 bg-surface p-3.5 ${wide ? 'sm:col-span-2' : ''}`}>
       <dt className="text-[11px] font-medium uppercase tracking-wider text-ink-3">{label}</dt>
       <dd className="text-[13.5px] font-semibold text-ink">{children}</dd>
+    </div>
+  )
+}
+
+function GateList({ gates }) {
+  return (
+    <div className="overflow-hidden rounded-xl border border-hairline">
+      {gates.map((gate, i) => (
+        <div key={`${gate.gate}-${i}`} className="flex items-start justify-between gap-3 border-b border-hairline bg-surface px-4 py-2.5 last:border-b-0">
+          <div className="grid gap-0.5">
+            <span className="mono text-[12.5px] text-ink">{gate.gate}</span>
+            <span className="text-[12px] text-ink-2">{gate.message}</span>
+          </div>
+          <StatusBadge status={gate.status} />
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function PlanSteps({ plan }) {
+  const parts = [
+    ['Étapes', plan.steps],
+    ['Vérifications', plan.verify],
+    ['En cas d’échec ou d’interruption', plan.rollback],
+    ['Dans tous les cas', plan.finally],
+  ].filter(([, steps]) => steps?.length > 0)
+  return (
+    <div className="grid gap-2">
+      <span className="text-[11px] font-medium uppercase tracking-wider text-ink-3">Plan calculé</span>
+      <div className="grid gap-3 rounded-xl border border-hairline bg-surface p-4">
+        {parts.map(([title, steps]) => (
+          <div key={title} className="grid gap-1">
+            <span className="text-[12px] font-semibold text-ink">{title}</span>
+            <ol className="ml-5 list-decimal text-[12.5px] text-ink-2">
+              {steps.map((step, i) => (
+                <li key={i}>{step.name}</li>
+              ))}
+            </ol>
+          </div>
+        ))}
+        <details>
+          <summary className="cursor-pointer text-[12px] text-ink-2">Détail technique</summary>
+          <pre className="log-pre max-h-[240px]">{JSON.stringify(plan, null, 2)}</pre>
+        </details>
+      </div>
+    </div>
+  )
+}
+
+const PREVIEW_DECISIONS = {
+  proceed: { tone: 'good', label: 'Exécution immédiate' },
+  await_approval: { tone: 'warn', label: 'Approbation requise' },
+  reject: { tone: 'bad', label: 'Serait refusée' },
+}
+
+function Preview({ preview }) {
+  const { plan, report } = preview
+  const decision = PREVIEW_DECISIONS[report.decision] || { tone: 'neutral', label: report.decision }
+  return (
+    <div className="grid gap-3 rounded-xl border border-hairline bg-surface-2 p-4">
+      <div className="flex items-center justify-between gap-3">
+        <span className="text-[13px] font-semibold text-ink">Aperçu : rien n’a été soumis</span>
+        <StatusBadge
+          tone={decision.tone}
+          label={
+            report.decision === 'await_approval'
+              ? `${report.required_approvals} approbation(s) requise(s)`
+              : decision.label
+          }
+        />
+      </div>
+      <GateList gates={asArray(report.results)} />
+      {plan ? <PlanSteps plan={plan} /> : null}
     </div>
   )
 }
@@ -64,6 +115,8 @@ export function SocleOperationForm({ environments, initial, token, onClose, onDo
   const [inPlace, setInPlace] = useState(false)
   const [target, setTarget] = useState('')
   const [runbookName, setRunbookName] = useState('')
+  const [confirmation, setConfirmation] = useState('')
+  const [infraPlans, setInfraPlans] = useState(null)
   const [spec, setSpec] = useState(null)
   const [reason, setReason] = useState('')
   const [ticket, setTicket] = useState('')
@@ -88,15 +141,16 @@ export function SocleOperationForm({ environments, initial, token, onClose, onDo
   }
 
   const specOptions = useMemo(() => {
-    if (!spec) return { stacks: [], backups: [], runbooks: [] }
+    if (!spec) return { stacks: [], backups: [], runbooks: [], vms: [] }
     return {
       stacks: Object.keys(spec.stacks || {}).sort(),
       backups: Object.keys(spec.backups || {}).sort(),
       runbooks: Object.keys(spec.runbooks || {}).sort(),
+      vms: Object.keys(spec.targets || {}).filter((name) => spec.targets[name].kind === 'vm').sort(),
     }
   }, [spec])
 
-  const needsSpec = ['infra_plan', 'infra_apply', 'backup', 'restore', 'restore_drill', 'runbook'].includes(kind)
+  const needsSpec = !SERVICE_KINDS.includes(kind)
 
   useEffect(() => {
     if (!needsSpec || spec) return
@@ -105,11 +159,41 @@ export function SocleOperationForm({ environments, initial, token, onClose, onDo
       .then((data) => {
         if (!cancelled) setSpec(data)
       })
-      .catch(() => {})
+      .catch((err) => {
+        if (!cancelled) setError(`Spécification illisible : ${err.message}`)
+      })
     return () => {
       cancelled = true
     }
   }, [needsSpec, spec, token])
+
+  // Seul un plan réussi de la même stack et du même environnement s'applique.
+  useEffect(() => {
+    if (kind !== 'infra_apply' || !stack) return
+    let cancelled = false
+    const query = new URLSearchParams({ kind: 'infra_plan', status: 'succeeded', environment, subject: stack, limit: '10' })
+    api(`/v1/socle/operations?${query}`, { token })
+      .then((data) => {
+        if (cancelled) return
+        const plans = asArray(data)
+        setInfraPlans(plans)
+        setPlanOperation(plans[0]?.id || '')
+      })
+      .catch(() => {
+        if (!cancelled) setInfraPlans([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [kind, stack, environment, token])
+
+  // Une politique de sauvegarde appartient à un seul environnement.
+  function onPolicyChange(value) {
+    setPolicy(value)
+    setPreview(null)
+    const owner = spec?.backups?.[value]?.environment
+    if (owner) setEnvironment(owner)
+  }
 
   function onEnvironmentChange(value) {
     const next = environments.find((item) => item.name === value)
@@ -219,7 +303,15 @@ export function SocleOperationForm({ environments, initial, token, onClose, onDo
       return
     }
     if (kind === 'patch' && !target.trim()) {
-      setError('Ciblez un patch.')
+      setError('Sélectionnez les serveurs à mettre à jour.')
+      return
+    }
+    if (kind === 'scale' && Number(min) > Number(max)) {
+      setError('Le minimum de réplicas dépasse le maximum.')
+      return
+    }
+    if (mode === 'submit' && kind === 'restore' && inPlace && confirmation.trim() !== environment) {
+      setError(`Saisissez « ${environment} » pour confirmer l’écrasement des données.`)
       return
     }
     if (kind === 'runbook' && !runbookName) {
@@ -261,7 +353,7 @@ export function SocleOperationForm({ environments, initial, token, onClose, onDo
         <header className="flex items-start justify-between gap-4 border-b border-hairline px-6 py-4">
           <div>
             <h2 className="text-[16px] font-semibold tracking-tight text-ink">Nouvelle opération Socle</h2>
-            <p className="mt-1 text-[13px] text-ink-2">Déploiement, rollback ou scaling gouverné par portes et audit</p>
+            <p className="mt-1 text-[13px] text-ink-2">Contrôlée par les portes de la politique et tracée dans l’audit</p>
           </div>
           <button type="button" className="btn btn-sm btn-ghost" onClick={onClose}>
             Fermer
@@ -271,19 +363,15 @@ export function SocleOperationForm({ environments, initial, token, onClose, onDo
         <form className="flex min-h-0 flex-1 flex-col" onSubmit={(event) => submit(event, 'submit')}>
           <div className="grid gap-5 overflow-y-auto px-6 py-5">
             <ErrorBanner error={error} />
-            {preview ? (
-              <div className="log-terminal">
-                <div className="flex items-center justify-between border-b border-hairline px-4 py-3">
-                  <span className="text-[11px] font-medium uppercase tracking-wider text-ink-3">Simulation des portes</span>
-                  <StatusBadge status="ok" label="Valide" />
-                </div>
-                <pre className="log-pre max-h-[180px]">{JSON.stringify(preview, null, 2)}</pre>
-              </div>
-            ) : null}
+            {preview ? <Preview preview={preview} /> : null}
 
             <div className="grid gap-4 sm:grid-cols-2">
               <Field label="Environnement">
-                <select value={environment} onChange={(e) => onEnvironmentChange(e.target.value)}>
+                <select
+                  value={environment}
+                  disabled={POLICY_KINDS.includes(kind) && Boolean(policy)}
+                  onChange={(e) => onEnvironmentChange(e.target.value)}
+                >
                   {environments.map((item) => (
                     <option key={item.name} value={item.name}>
                       {item.name} ({item.tier})
@@ -317,9 +405,9 @@ export function SocleOperationForm({ environments, initial, token, onClose, onDo
                     resetSelection()
                   }}
                 >
-                  {ACTION_KINDS.map((k) => (
-                    <option key={k.id} value={k.id}>
-                      {k.label}
+                  {Object.entries(ACTION_LABELS).map(([id, label]) => (
+                    <option key={id} value={id}>
+                      {label}
                     </option>
                   ))}
                 </select>
@@ -349,7 +437,7 @@ export function SocleOperationForm({ environments, initial, token, onClose, onDo
               {kind === 'scale' ? (
                 <>
                   <Field label="Réplicas min">
-                    <input type="number" min="0" value={min} onChange={(e) => setMin(e.target.value)} />
+                    <input type="number" min="1" value={min} onChange={(e) => setMin(e.target.value)} />
                   </Field>
                   <Field label="Réplicas max">
                     <input type="number" min="1" value={max} onChange={(e) => setMax(e.target.value)} />
@@ -372,13 +460,25 @@ export function SocleOperationForm({ environments, initial, token, onClose, onDo
               ) : null}
               {kind === 'infra_apply' ? (
                 <Field label="Opération infra_plan">
-                  <input className="mono" value={planOperation} onChange={(e) => setPlanOperation(e.target.value)} placeholder="op-…" />
+                  {infraPlans?.length > 0 ? (
+                    <select value={planOperation} onChange={(e) => setPlanOperation(e.target.value)}>
+                      {infraPlans.map((op) => (
+                        <option key={op.id} value={op.id}>
+                          {fmtDate(op.created_at)} · {op.requested_by}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <p className="text-[12.5px] text-ink-2">
+                      {stack ? 'Aucun plan réussi : lancez d’abord « Plan d’infrastructure ».' : 'Sélectionnez une stack.'}
+                    </p>
+                  )}
                 </Field>
               ) : null}
               {POLICY_KINDS.includes(kind) ? (
                 <Field label="Politique de sauvegarde">
                   {specOptions.backups.length > 0 ? (
-                    <select value={policy} onChange={(e) => setPolicy(e.target.value)}>
+                    <select value={policy} onChange={(e) => onPolicyChange(e.target.value)}>
                       <option value="">Sélectionner…</option>
                       {specOptions.backups.map((p) => (
                         <option key={p} value={p}>{p}</option>
@@ -399,13 +499,23 @@ export function SocleOperationForm({ environments, initial, token, onClose, onDo
                   </Field>
                   <label className="inline-flex items-center gap-2 pb-2 text-[13px] text-ink-2 sm:col-span-2">
                     <input type="checkbox" checked={inPlace} onChange={(e) => setInPlace(e.target.checked)} />
-                    Restauration en place (sur la cible de production)
+                    Restauration en place : écrase les données actuelles
                   </label>
+                  {inPlace ? (
+                    <Field label={`Saisissez « ${environment} » pour confirmer`}>
+                      <input className="mono" value={confirmation} onChange={(e) => setConfirmation(e.target.value)} autoComplete="off" />
+                    </Field>
+                  ) : null}
                 </>
               ) : null}
               {kind === 'patch' ? (
-                <Field label="Cible du patch">
-                  <input className="mono" value={target} onChange={(e) => setTarget(e.target.value)} placeholder="service, nœud ou dépôt" />
+                <Field label="Serveurs à mettre à jour">
+                  <select value={target} onChange={(e) => setTarget(e.target.value)}>
+                    <option value="">Sélectionner…</option>
+                    {specOptions.vms.map((name) => (
+                      <option key={name} value={name}>{name}</option>
+                    ))}
+                  </select>
                 </Field>
               ) : null}
               {kind === 'runbook' ? (
@@ -435,7 +545,7 @@ export function SocleOperationForm({ environments, initial, token, onClose, onDo
             </Field>
 
             <div className="grid gap-4 sm:grid-cols-2 sm:items-end">
-              <Field label="Ticket de changement (optionnel)">
+              <Field label="Ticket de changement (selon la politique)">
                 <input className="mono" value={ticket} onChange={(e) => setTicket(e.target.value)} placeholder="CHG-4092" />
               </Field>
               <label className="inline-flex items-center gap-2 pb-2 text-[13px] text-ink-2">
@@ -459,10 +569,60 @@ export function SocleOperationForm({ environments, initial, token, onClose, onDo
   )
 }
 
-export function OperationDetails({ operationId, token, onClose }) {
+/** Suit une opération jusqu'à sa fin, journal compris. */
+function useOperation(operationId, token) {
   const [operation, setOperation] = useState(null)
-  const [logs, setLogs] = useState(null)
+  const [logs, setLogs] = useState([])
   const [error, setError] = useState('')
+  const [version, setVersion] = useState(0)
+
+  useEffect(() => {
+    let cancelled = false
+    let timer
+    let after = 0
+
+    async function poll() {
+      try {
+        const fresh = await api(`/v1/socle/operations/${operationId}`, { token })
+        // Le journal après l'état : une opération terminée a tout écrit.
+        for (;;) {
+          const lines = asArray(
+            await api(`/v1/socle/operations/${operationId}/logs?after=${after}&limit=${LOG_PAGE}`, { token }),
+          )
+          if (cancelled) return
+          if (lines.length > 0) {
+            after = lines[lines.length - 1].seq
+            setLogs((previous) => [...previous, ...lines])
+          }
+          if (lines.length < LOG_PAGE) break
+        }
+        setOperation(fresh)
+        setError('')
+        if (isActiveStatus(fresh.status)) timer = setTimeout(poll, 2500)
+      } catch (err) {
+        if (cancelled) return
+        setError(err.message)
+        if (!err.status || err.status >= 500) timer = setTimeout(poll, 5000)
+      }
+    }
+
+    queueMicrotask(() => {
+      if (cancelled) return
+      setLogs([])
+      poll()
+    })
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [operationId, token, version])
+
+  const reload = useCallback(() => setVersion((v) => v + 1), [])
+  return { operation, logs, error, reload }
+}
+
+export function OperationDetails({ operationId, token, onClose, onStop }) {
+  const { operation, logs, error, reload } = useOperation(operationId, token)
 
   useEffect(() => {
     function onKey(e) {
@@ -472,30 +632,11 @@ export function OperationDetails({ operationId, token, onClose }) {
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
 
-  useEffect(() => {
-    let cancelled = false
-    api(`/v1/socle/operations/${operationId}`, { token })
-      .then((data) => {
-        if (!cancelled) setOperation(data)
-      })
-      .catch((err) => {
-        if (!cancelled) setError(err.message)
-      })
-    api(`/v1/socle/operations/${operationId}/logs?limit=300`, { token })
-      .then((data) => {
-        if (!cancelled) setLogs(asArray(data))
-      })
-      .catch(() => {
-        if (!cancelled) setLogs([])
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [operationId, token])
+  const waiting = operation?.status === 'awaiting_approval'
 
   return (
     <div
-      className="fixed inset-0 z-[70] flex animate-fade-in justify-end backdrop-blur-sm"
+      className="fixed inset-0 z-[55] flex animate-fade-in justify-end backdrop-blur-sm"
       style={{ background: 'var(--overlay)' }}
       onClick={(event) => event.target === event.currentTarget && onClose()}
     >
@@ -515,13 +656,26 @@ export function OperationDetails({ operationId, token, onClose }) {
               {operation ? `${opKind(operation)} · ${opSubject(operation)} · ${opEnvironment(operation)}` : 'Chargement…'}
             </p>
           </div>
-          <button type="button" className="btn btn-sm btn-ghost shrink-0" onClick={onClose}>
-            Fermer <span className="kbd">ESC</span>
-          </button>
+          <div className="flex shrink-0 items-center gap-2">
+            {operation && onStop && isStoppable(operation) ? (
+              <button type="button" className="btn btn-sm btn-danger" onClick={() => onStop(operation, reload)}>
+                {operation.status === 'running' ? 'Interrompre' : 'Annuler l’opération'}
+              </button>
+            ) : null}
+            <button type="button" className="btn btn-sm btn-ghost" onClick={onClose}>
+              Fermer <span className="kbd">ESC</span>
+            </button>
+          </div>
         </header>
 
         <div className="grid flex-1 content-start gap-5 overflow-y-auto p-6">
-          <ErrorBanner error={error} />
+          <ErrorBanner error={error} onRetry={reload} />
+          {operation?.interruption ? (
+            <NoticeBanner>
+              Interruption demandée par {operation.interruption.by} le {fmtDate(operation.interruption.at)}
+              {operation.interruption.reason ? ` : ${operation.interruption.reason}` : ''}
+            </NoticeBanner>
+          ) : null}
           {operation ? (
             <dl className="grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-hairline bg-hairline sm:grid-cols-2">
               <Kv label="Demandé par">{operation.requested_by}</Kv>
@@ -529,87 +683,94 @@ export function OperationDetails({ operationId, token, onClose }) {
                 <span className="tnum">{fmtDate(operation.created_at)}</span>
               </Kv>
               <Kv label="Approbations">
-                <span className="tnum">
-                  {asArray(operation.approvals).length} / {operation.required_approvals || 0}
-                </span>
+                <span className="tnum">{approvalText(operation)}</span>
               </Kv>
               <Kv label="Ticket">
                 <span className="mono text-[12.5px] font-medium">{operation.request?.change_ticket || '—'}</span>
               </Kv>
+              {waiting && operation.approval_expires_at ? (
+                <Kv label="Expiration de la demande" wide>
+                  {fmtDate(operation.approval_expires_at)} ({fmtRelative(operation.approval_expires_at)})
+                </Kv>
+              ) : null}
+              {operation.started_at ? (
+                <Kv label="Début">
+                  <span className="tnum">{fmtDate(operation.started_at)}</span>
+                </Kv>
+              ) : null}
+              {operation.finished_at ? (
+                <Kv label="Fin">
+                  <span className="tnum">{fmtDate(operation.finished_at)}</span>
+                </Kv>
+              ) : null}
               {operation.request?.reason ? (
                 <Kv label="Motif" wide>
                   {operation.request.reason}
                 </Kv>
               ) : null}
               {operation.plan_hash ? (
-                <Kv label="Empreinte du plan">
-                  <span className="mono text-[12px]">{String(operation.plan_hash).slice(0, 24)}…</span>
-                </Kv>
-              ) : null}
-              {operation.resolved ? (
-                <Kv label="Résolue">
-                  <span className="tnum">{fmtDate(operation.resolved)}</span>
+                <Kv label="Empreinte du plan" wide>
+                  <span className="mono break-all text-[12px]">{operation.plan_hash}</span>
                 </Kv>
               ) : null}
               {operation.outcome ? (
                 <Kv label="Issue" wide>
-                  <span className="mono text-[12.5px]">{typeof operation.outcome === 'object' ? JSON.stringify(operation.outcome) : String(operation.outcome)}</span>
+                  {operation.outcome.message}
+                  {operation.outcome.incident_id ? (
+                    <span className="mono mt-1 block text-[12px] font-medium text-ink-2">
+                      Incident {operation.outcome.incident_id}
+                    </span>
+                  ) : null}
                 </Kv>
               ) : null}
             </dl>
-          ) : (
+          ) : error ? null : (
             <Spinner label="Chargement des détails…" />
           )}
 
-          {operation && Array.isArray(operation.gates) && operation.gates.length > 0 ? (
+          {operation?.gates?.length > 0 ? (
             <div className="grid gap-2">
               <span className="text-[11px] font-medium uppercase tracking-wider text-ink-3">Portes de validation</span>
+              <GateList gates={operation.gates} />
+            </div>
+          ) : null}
+
+          {operation?.approvals?.length > 0 ? (
+            <div className="grid gap-2">
+              <span className="text-[11px] font-medium uppercase tracking-wider text-ink-3">Décisions</span>
               <div className="overflow-hidden rounded-xl border border-hairline">
-                {operation.gates.map((gate, i) => (
-                  <div key={i} className="flex items-center justify-between gap-3 border-b border-hairline bg-surface px-4 py-2.5 last:border-b-0">
-                    <span className="mono text-[12.5px] text-ink">{gate.name || gate.kind || gate.id || `gate ${i + 1}`}</span>
-                    <StatusBadge status={gate.status || gate.result || 'pending'} />
+                {operation.approvals.map((a) => (
+                  <div key={`${a.approver}-${a.at}`} className="flex items-start justify-between gap-3 border-b border-hairline bg-surface px-4 py-2.5 last:border-b-0">
+                    <div className="grid gap-0.5 text-[12.5px]">
+                      <strong className="font-semibold text-ink">{a.approver}</strong>
+                      <span className="text-ink-2">
+                        {fmtDate(a.at)}
+                        {a.comment ? ` · ${a.comment}` : ''}
+                      </span>
+                    </div>
+                    <StatusBadge
+                      tone={a.decision === 'approved' ? 'good' : 'bad'}
+                      label={a.decision === 'approved' ? 'Approuvée' : 'Refusée'}
+                    />
                   </div>
                 ))}
               </div>
             </div>
           ) : null}
 
-          {operation && Array.isArray(operation.approvals) && operation.approvals.length > 0 ? (
-            <div className="grid gap-2">
-              <span className="text-[11px] font-medium uppercase tracking-wider text-ink-3">
-                Approbations ({asArray(operation.approvals).length}/{operation.required_approvals || 0})
-              </span>
-              <div className="flex flex-wrap gap-1.5">
-                {asArray(operation.approvals).map((a, i) => (
-                  <span key={i} className="tag">
-                    {typeof a === 'object' ? a.by || a.actor || a.approver || JSON.stringify(a) : String(a)}
-                  </span>
-                ))}
-              </div>
-            </div>
-          ) : null}
-
-          {operation?.plan ? (
-            <div className="grid gap-2">
-              <span className="text-[11px] font-medium uppercase tracking-wider text-ink-3">Plan calculé</span>
-              <div className="log-terminal">
-                <pre className="log-pre max-h-[240px]">{JSON.stringify(operation.plan, null, 2)}</pre>
-              </div>
-            </div>
-          ) : null}
+          {operation?.plan ? <PlanSteps plan={operation.plan} /> : null}
 
           <div className="grid gap-2.5">
             <span className="text-[11px] font-medium uppercase tracking-wider text-ink-3">Journal d’exécution</span>
-            {logs === null ? <Spinner label="Chargement des logs…" /> : null}
-            {Array.isArray(logs) && logs.length > 0 ? (
+            {logs.length > 0 ? (
               <div className="log-terminal">
                 <pre className="log-pre">
                   {logs.map((line) => `[${fmtDate(line.ts)}] ${line.level} ${line.step}: ${line.message}`).join('\n')}
                 </pre>
               </div>
-            ) : null}
-            {Array.isArray(logs) && logs.length === 0 ? <p className="text-[12.5px] text-ink-2">Aucun log enregistré.</p> : null}
+            ) : (
+              <p className="text-[12.5px] text-ink-2">Aucune ligne enregistrée.</p>
+            )}
           </div>
         </div>
       </aside>

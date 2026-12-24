@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { isActiveStatus, statusTone } from '../api'
+import { isActiveStatus, statusLabel, statusTone } from '../api'
 import Icon from './Icon'
 
 const TONE_CLASS = {
@@ -17,15 +17,15 @@ function badgeText(value) {
   return String(value)
 }
 
-export function StatusBadge({ status, label }) {
+export function StatusBadge({ status, label, tone: forcedTone }) {
   const statusText = badgeText(status)
   const labelText = badgeText(label)
-  const tone = statusTone(statusText)
+  const tone = forcedTone || statusTone(statusText)
   const pulse = isActiveStatus(statusText)
   return (
     <span className={`chip ${TONE_CLASS[tone] || TONE_CLASS.neutral}`}>
       <span className={`status-dot ${pulse ? 'animate-pulse-ring' : ''}`} aria-hidden="true" />
-      <span>{labelText || statusText || 'inconnu'}</span>
+      <span>{labelText || statusLabel(statusText) || 'inconnu'}</span>
     </span>
   )
 }
@@ -151,8 +151,12 @@ export function SearchInput({ value, onChange, placeholder = 'Rechercher…', la
   )
 }
 
-export function ConfirmDialog({
-  open,
+/** Monté à chaque ouverture : un motif saisi puis abandonné ne resurgit pas. */
+export function ConfirmDialog({ open, ...props }) {
+  return open ? <ConfirmPanel {...props} /> : null
+}
+
+function ConfirmPanel({
   title,
   description,
   confirmLabel = 'Confirmer',
@@ -167,13 +171,16 @@ export function ConfirmDialog({
 }) {
   const [reason, setReason] = useState('')
   const panelRef = useRef(null)
-  const restoreRef = useRef(null)
+  // Lu au premier rendu, avant que `autoFocus` ne déplace le focus.
+  const previousFocus = useRef(typeof document === 'undefined' ? null : document.activeElement)
 
   useEffect(() => {
-    if (!open) return
-    restoreRef.current = document.activeElement
     function onKey(e) {
-      if (e.key === 'Escape' && !busy) onCancel?.()
+      if (e.key === 'Escape') {
+        // Seule la confirmation se ferme, pas le panneau placé dessous.
+        e.stopImmediatePropagation()
+        if (!busy) onCancel?.()
+      }
       if (e.key === 'Tab' && panelRef.current) {
         const nodes = panelRef.current.querySelectorAll(
           'button:not(:disabled), [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
@@ -190,20 +197,21 @@ export function ConfirmDialog({
         }
       }
     }
-    window.addEventListener('keydown', onKey)
-    return () => {
-      window.removeEventListener('keydown', onKey)
-      if (restoreRef.current instanceof HTMLElement) restoreRef.current.focus()
-    }
-  }, [open, busy, onCancel])
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [busy, onCancel])
 
-  if (!open) return null
+  useEffect(() => {
+    const previous = previousFocus.current
+    return () => {
+      if (previous instanceof HTMLElement) previous.focus()
+    }
+  }, [])
 
   function submit(e) {
     e.preventDefault()
     if (withReason && reasonRequired && !reason.trim()) return
     onConfirm?.(reason.trim())
-    setReason('')
   }
 
   return (
@@ -242,10 +250,8 @@ export function ConfirmDialog({
             type="button"
             className="btn btn-ghost"
             disabled={busy}
-            onClick={() => {
-              setReason('')
-              onCancel?.()
-            }}
+            autoFocus={!withReason}
+            onClick={() => onCancel?.()}
           >
             Annuler
           </button>

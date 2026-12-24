@@ -12,19 +12,7 @@ import {
   Surface,
 } from '../components/ui'
 import { OperationDetails, SocleOperationForm } from '../components/SocleModals'
-
-function opKind(op) {
-  return op?.request?.action?.kind || op?.kind || 'opération'
-}
-
-function opSubject(op) {
-  const action = op?.request?.action || {}
-  return action.service || action.subject || action.stack || action.policy || action.target || action.runbook || op?.id || '—'
-}
-
-function opEnvironment(op) {
-  return op?.request?.environment || op?.environment || '—'
-}
+import { approvalText, isStoppable, opEnvironment, opKind, opSubject, stopNotice } from '../operations'
 
 function Count({ value }) {
   return (
@@ -42,9 +30,13 @@ function QueueRow({ item, busyKey, onInspect, onReject, onApprove, onCancel }) {
           <span className="tag">{item.kind}</span>
           <strong className="text-[13.5px] font-semibold text-ink">{item.title}</strong>
           <StatusBadge status={item.status} />
+          {item.raw.interruption && item.status === 'running' ? <StatusBadge tone="warn" label="Interruption demandée" /> : null}
         </div>
         <p className="truncate text-[12.5px] text-ink-2">
           <span className="mono">{item.id}</span> · {item.subtitle} · {fmtRelative(item.createdAt)}
+          {item.status === 'awaiting_approval' && item.raw.approval_expires_at
+            ? ` · expire ${fmtRelative(item.raw.approval_expires_at)}`
+            : ''}
         </p>
       </div>
       <div className="flex flex-wrap items-center gap-2">
@@ -71,14 +63,14 @@ function QueueRow({ item, busyKey, onInspect, onReject, onApprove, onCancel }) {
               </button>
             </>
           ) : null}
-          {['queued', 'running', 'in_progress', 'awaiting_approval'].includes(item.status) ? (
+          {isStoppable(item.raw) ? (
             <button
               type="button"
               className="btn btn-sm btn-danger"
               disabled={busyKey === item.id}
-              onClick={() => onCancel(item)}
+              onClick={() => onCancel(item.raw)}
             >
-              Annuler
+              {item.status === 'running' ? 'Interrompre' : 'Annuler'}
             </button>
           ) : null}
       </div>
@@ -152,7 +144,7 @@ export default function Workloads({
       kind: 'socle',
       id: op.id,
       title: `${opKind(op)} · ${opSubject(op)}`,
-      subtitle: `${opEnvironment(op)} · par ${op.requested_by} · ${asArray(op.approvals).length}/${op.required_approvals || 0} approbations`,
+      subtitle: `${opEnvironment(op)} · par ${op.requested_by} · ${approvalText(op)}`,
       status: op.status,
       createdAt: op.created_at,
       raw: op,
@@ -179,13 +171,15 @@ export default function Workloads({
     setError('')
     setMessage('')
     try {
-      const body = confirmState.withReason ? { ...confirmState.body, comment: reason, reason } : confirmState.body
-      const res = await api(confirmState.path, { method: 'POST', body: body || {}, token })
-      setMessage(res?.message || confirmState.successMessage || 'Action effectuée.')
+      const body = { [confirmState.reasonField]: reason }
+      const result = await api(confirmState.path, { method: 'POST', body, token })
+      setMessage(confirmState.success(result))
       setConfirmState(null)
+      confirmState.onSuccess?.()
       load()
     } catch (err) {
       setError(err.message)
+      setConfirmState(null)
     } finally {
       setBusyKey('')
     }
@@ -210,34 +204,40 @@ export default function Workloads({
     setConfirmState({
       key: item.id,
       title: `Rejeter ${item.id} ?`,
-      description: 'L’opération sera annulée et consignée dans l’audit.',
+      description: 'La demande sera refusée définitivement et consignée dans l’audit.',
       confirmLabel: 'Rejeter',
       tone: 'danger',
-      withReason: true,
+      reasonField: 'comment',
       reasonLabel: 'Motif du rejet',
       reasonRequired: true,
       path: `/v1/socle/operations/${item.id}/reject`,
-      successMessage: `Opération ${item.id} rejetée.`,
+      success: () => `Opération ${item.id} rejetée.`,
     })
   }
 
-  function requestCancel(item) {
+  function requestStop(op, onSuccess) {
+    const running = op.status === 'running'
     setConfirmState({
-        key: item.id,
-        title: `Annuler ${item.id} ?`,
-        description: 'L’exécution en cours sera interrompue.',
-        confirmLabel: 'Annuler l’opération',
-        tone: 'danger',
-        path: `/v1/socle/operations/${item.id}/cancel`,
-        body: { reason: 'annulation depuis la console' },
-        successMessage: `Opération ${item.id} annulée.`,
-      })
+      key: op.id,
+      title: running ? `Interrompre ${op.id} ?` : `Annuler ${op.id} ?`,
+      description: stopNotice(op),
+      confirmLabel: running ? 'Interrompre' : 'Annuler l’opération',
+      tone: 'danger',
+      reasonField: 'reason',
+      reasonLabel: 'Motif (consigné dans l’audit)',
+      path: `/v1/socle/operations/${op.id}/cancel`,
+      success: (result) =>
+        result?.status === 'cancelled'
+          ? `Opération ${op.id} annulée.`
+          : `Interruption de ${op.id} demandée : l’étape en cours s’arrête.`,
+      onSuccess,
+    })
   }
 
   const QUEUE_FILTERS = [
     { id: 'all', label: 'Tout' },
     { id: 'pending', label: 'En attente' },
-    { id: 'active', label: 'En cours' },
+    { id: 'active', label: 'Non terminées' },
   ]
 
   return (
@@ -352,9 +352,15 @@ export default function Workloads({
                             </td>
                             <td>
                               {service.drift ? (
-                                <StatusBadge status="warning" label="Dérive" />
+                                <div className="grid gap-1">
+                                  <div><StatusBadge status="warning" label="Dérive" /></div>
+                                  <span className="max-w-[260px] text-[12px] text-ink-2">{service.drift}</span>
+                                </div>
                               ) : (
-                                <StatusBadge status="ok" label="Conforme" />
+                                <StatusBadge
+                                  status={service.version ? 'ok' : 'neutral'}
+                                  label={service.version ? 'Conforme' : 'Jamais déployé'}
+                                />
                               )}
                             </td>
                             <td>
@@ -418,7 +424,7 @@ export default function Workloads({
                   onInspect={(id) => setInspectOpId(id)}
                   onReject={requestReject}
                   onApprove={approveOp}
-                  onCancel={requestCancel}
+                  onCancel={(op) => requestStop(op)}
                 />
               ))}
             </div>
@@ -443,6 +449,7 @@ export default function Workloads({
         <OperationDetails
           operationId={activeOpId}
           token={token}
+          onStop={requestStop}
           onClose={() => {
             setInspectOpId(null)
             onClearInitials?.()
@@ -456,7 +463,7 @@ export default function Workloads({
         description={confirmState?.description}
         confirmLabel={confirmState?.confirmLabel || 'Confirmer'}
         tone={confirmState?.tone || 'primary'}
-        withReason={Boolean(confirmState?.withReason)}
+        withReason
         reasonLabel={confirmState?.reasonLabel}
         reasonRequired={Boolean(confirmState?.reasonRequired)}
         busy={Boolean(busyKey)}

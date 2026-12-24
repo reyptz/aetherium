@@ -1,20 +1,10 @@
 <!DOCTYPE html>
-<html lang="fr">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Aetherium Ultra KEM — Formal Mathematical Specification</title>
-<script>
-MathJax = {
-  tex: {
-    inlineMath: [['$', '$'], ['\\(', '\\)']],
-    displayMath: [['$$', '$$'], ['\\[', '\\]']],
-    packages: {'[+]': ['boldsymbol']},
-    tags: 'none'
-  },
-  options: { skipHtmlTags: ['script','noscript','style','textarea','pre'] }
-};
-</script>
+<script src="/kem-spec.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/mathjax/3.2.2/es5/tex-chtml.min.js"></script>
 <link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,600;1,400&family=JetBrains+Mono:wght@400;600&family=Cormorant+Garamond:wght@300;400;600&display=swap" rel="stylesheet">
 <style>
@@ -572,7 +562,7 @@ MathJax = {
     <li><a href="#section-4">Decapsulation</a></li>
     <li><a href="#section-5">Security</a></li>
   </ul>
-  <button class="theme-toggle" onclick="toggleTheme()">Mode</button>
+  <button class="theme-toggle" type="button" aria-label="Toggle theme">Mode</button>
 </nav>
 
 <!-- ═══════════════════ COVER ═══════════════════ -->
@@ -981,44 +971,6 @@ MathJax = {
 </div>
 
 </div><!-- /doc -->
-
-<script>
-  function toggleTheme() {
-    const html = document.documentElement;
-    const currentTheme = html.getAttribute('data-theme');
-    const newTheme = currentTheme === 'dark' ? 'light' : 'dark';
-    html.setAttribute('data-theme', newTheme);
-    localStorage.setItem('theme', newTheme);
-    const button = document.querySelector('.theme-toggle');
-    button.textContent = newTheme === 'dark' ? 'Light' : 'Dark';
-  }
-
-  document.addEventListener('DOMContentLoaded', () => {
-    const savedTheme = localStorage.getItem('theme') || 'light';
-    document.documentElement.setAttribute('data-theme', savedTheme);
-    const button = document.querySelector('.theme-toggle');
-    button.textContent = savedTheme === 'dark' ? 'Light' : 'Dark';
-  });
-
-  const sections = document.querySelectorAll('.section');
-  const navLinks = document.querySelectorAll('.nav-links a');
-
-  window.addEventListener('scroll', () => {
-    let current = '';
-    sections.forEach(section => {
-      const sectionTop = section.offsetTop;
-      if (scrollY >= sectionTop - 100) {
-        current = section.getAttribute('id');
-      }
-    });
-    navLinks.forEach(link => {
-      link.classList.remove('active');
-      if (link.getAttribute('href') === `#${current}`) {
-        link.classList.add('active');
-      }
-    });
-  });
-</script>
 
 </body>
 </html>
