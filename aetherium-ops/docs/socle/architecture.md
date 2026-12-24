@@ -174,6 +174,5 @@ stateDiagram-v2
   analyse Checkov reste non bloquante jusqu'au traitement des premiers écarts.
 - L'exercice DocumentDB contrôle la connectivité du clone, pas encore une
   requête applicative.
-- L'agent eBPF Shinra (privilèges noyau) reste à empaqueter en service système.
 - Agents d'exécution déportés (sites sans accès entrant) : non nécessaires à
   l'échelle ETI, prévus si le besoin apparaît.

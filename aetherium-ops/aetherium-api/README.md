@@ -123,7 +123,7 @@ L'accès au socket Docker donne les pleins pouvoirs sur l'hôte : placez l'API s
 une machine dédiée si vous exposez des leurres, ou désactivez leur création
 (`SHINRA_AUTO_PROVISION=false`).
 
-L'agent eBPF s'authentifie avec `AETHERIUM_SHINRA_AGENT_TOKEN`, qui ne permet
+L'[agent eBPF](crates/shinra-agent/README.md) s'authentifie avec `AETHERIUM_SHINRA_AGENT_TOKEN`, qui ne permet
 que d'envoyer des événements et de lire la liste des leurres.
 
 ## Routes

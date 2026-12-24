@@ -71,6 +71,34 @@ jobs:
           cargo audit
 
   # ---------------------------------------------------------------------------
+  # Agent eBPF, hors du workspace : Linux et clang seulement
+  # ---------------------------------------------------------------------------
+  shinra-agent:
+    name: Agent eBPF Shinra
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ env.API_DIR }}/crates/shinra-agent
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ env.API_DIR }}/crates/shinra-agent
+      - run: sudo apt-get update && sudo apt-get install -y clang libbpf-dev
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      # Le vérificateur du noyau peut refuser un programme qui compile.
+      - name: Chargement dans le noyau
+        run: |
+          sudo AETHERIUM_SHINRA_AGENT_TOKEN=jeton-de-ci timeout --preserve-status 5 \
+            target/release/shinra-agent
+
+  # ---------------------------------------------------------------------------
   # Spécification, GitOps, console et playbooks pilotés par socle
   # ---------------------------------------------------------------------------
   platform:
