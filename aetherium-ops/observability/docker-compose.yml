@@ -16,9 +16,10 @@ services:
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./rules:/etc/prometheus/rules:ro
-    # Linux : rend joignable le serveur socle lancé sur l'hôte (make socle-serve).
+    # `api` désigne ici l'aetherium-api lancée sur l'hôte, qui doit exposer ses
+    # métriques (AETHERIUM_METRICS_BIND, port 9464).
     extra_hosts:
-      - "host.docker.internal:host-gateway"
+      - "api:host-gateway"
     ports:
       - "127.0.0.1:9090:9090"
 
@@ -32,7 +33,7 @@ services:
       - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
       - ./secrets:/etc/alertmanager/secrets:ro
     extra_hosts:
-      - "host.docker.internal:host-gateway"
+      - "api:host-gateway"
     ports:
       - "127.0.0.1:9093:9093"
 

@@ -5,24 +5,34 @@ services:
     build:
       context: ./aetherium-api
     restart: unless-stopped
+    # Le temps qu'une opération en cours se termine ; sans opération, l'arrêt
+    # est immédiat.
+    stop_grace_period: 5m
     ports:
       - "127.0.0.1:8080:8080"
     environment:
       AETHERIUM_BIND: 0.0.0.0:8080
-      AETHERIUM_DEV_INSECURE: "${AETHERIUM_DEV_INSECURE:-true}"
+      # Lu par Prometheus sur le réseau interne : ce port n'est pas publié.
+      AETHERIUM_METRICS_BIND: 0.0.0.0:9464
+      AETHERIUM_DEV_INSECURE: "${AETHERIUM_DEV_INSECURE:-false}"
+      AETHERIUM_JWT_SECRET: "${AETHERIUM_JWT_SECRET:-}"
+      AETHERIUM_PUBLIC_URL: "${AETHERIUM_PUBLIC_URL:-http://localhost:8080}"
+      AETHERIUM_TRUST_PROXY_HEADERS: "${AETHERIUM_TRUST_PROXY_HEADERS:-false}"
       AETHERIUM_USERS: "${AETHERIUM_USERS:-[]}"
       AETHERIUM_SOCLE_SPEC: /repo/socle.yaml
       AETHERIUM_SOCLE_REPO_ROOT: /repo
       AETHERIUM_MONGODB_URL: mongodb://mongodb:27017/aetherium?replicaSet=rs0
-      AETHERIUM_SHINRA_DATA_DIR: /data/shinra/honeypots
+      AETHERIUM_SHINRA_AGENT_TOKEN: "${AETHERIUM_SHINRA_AGENT_TOKEN:-}"
       SHINRA_RUNTIME: "${SHINRA_RUNTIME:-docker}"
       AETHERIUM_PROMETHEUS_URL: http://prometheus:9090
       AETHERIUM_GRAFANA_URL: http://grafana:3000
       AETHERIUM_ALERTMANAGER_URL: http://alertmanager:9093
     volumes:
       - ./:/repo:ro
-      - aetherium-data:/data
       - /var/run/docker.sock:/var/run/docker.sock
+    # L'API ne tourne pas en root : elle atteint le socket par son groupe.
+    group_add:
+      - "${DOCKER_GID:-0}"
     depends_on:
       mongodb:
         condition: service_healthy
@@ -106,6 +116,5 @@ services:
       retries: 5
 
 volumes:
-  aetherium-data:
   mongodb-data:
   grafana-data:

@@ -26,10 +26,12 @@ Seule la branche `main` reçoit des correctifs.
 ## Ce qu'il faut savoir avant de signaler
 
 - **Configuration de développement.** Les fichiers `.env.example` fournissent
-  un compte `admin` / `admin`, activent `AETHERIUM_DEV_INSECURE` et montent le
-  socket Docker. Ces choix sont volontaires pour un usage local et sont
-  documentés ; ce ne sont pas des vulnérabilités, sauf s'ils s'activent
-  sans configuration explicite en dehors de ce cadre.
+  un compte `admin` / `admin` et activent `AETHERIUM_DEV_INSECURE` ; le
+  `docker-compose.yml` monte le socket Docker. Ces choix sont volontaires pour
+  un usage local et sont documentés. En dehors de ce cadre, `aetherium-api`
+  refuse de démarrer avec un secret absent, trop court ou d'exemple, et avec le
+  compte d'exemple s'il écoute sur le réseau : contourner ces refus sans
+  configuration explicite est une vulnérabilité.
 - **KEM (`aetherium-crypto`).** C'est une implémentation de référence sans
   preuve formelle ni audit. Les attaques sur la construction sont les
   bienvenues, et peuvent être publiées en ticket ou en pull request (voir

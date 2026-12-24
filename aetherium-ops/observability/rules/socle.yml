@@ -14,6 +14,16 @@ groups:
           summary: "Plan de contrôle socle injoignable depuis 5 minutes"
           description: "Déploiements, sauvegardes planifiées et exercices de restauration sont suspendus."
 
+      - alert: MoteurAetheriumArrete
+        expr: aetherium_engine_up == 0
+        for: 5m
+        labels:
+          severity: critical
+          service: aetherium-api
+        annotations:
+          summary: "Le moteur {{ $labels.engine }} d'aetherium-api ne démarre pas"
+          description: "L'API répond, mais ce moteur est configuré et absent depuis 5 minutes : voir ses journaux."
+
       - alert: SauvegardeRpoDepasse
         expr: socle_backup_rpo_compliant == 0
         for: 10m

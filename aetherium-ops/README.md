@@ -137,13 +137,14 @@ cp .env.example .env
 # Renseigner GF_ADMIN_PASSWORD et AETHERIUM_USERS (login console), puis pour
 # Alertmanager : make api-bootstrap (jeton PAT socle) → observability/secrets/socle-token
 make api-up
-# http://127.0.0.1:8080/api/health
+# http://127.0.0.1:8080/api/health    état de l'API, des moteurs et de MongoDB
 # http://127.0.0.1:8080/api/v1/services
 ```
 
-Le Compose n'expose aucun port des services internes. L'API conserve les jetons
-serveur côté process, injecte l'authentification vers les upstreams et centralise
-JWT, CORS, limites de corps et en-têtes de sécurité.
+Le Compose ne publie que l'API (8080) et MongoDB (27017, pour `cargo run`), et
+seulement sur `127.0.0.1`. L'API conserve les jetons serveur côté process,
+injecte l'authentification vers les upstreams et centralise JWT, CORS, limites
+de corps et en-têtes de sécurité.
 
 ### Prérequis
 - AWS CLI configuré avec les permissions nécessaires.
