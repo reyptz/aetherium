@@ -5,8 +5,10 @@ use thiserror::Error;
 pub enum Error {
     #[error(transparent)]
     Core(#[from] CoreError),
+    /// Le détail est déjà dans le message : pas de `source`, qui le répéterait
+    /// dans les journaux affichant toute la chaîne des causes.
     #[error("base de données : {0}")]
-    Db(#[from] mongodb::error::Error),
+    Db(mongodb::error::Error),
     /// Mise à jour concurrente détectée (verrouillage optimiste).
     #[error("modification concurrente de {0} : réessayez")]
     Stale(String),
@@ -21,6 +23,12 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 impl Error {
     pub fn internal(msg: impl Into<String>) -> Self {
         Self::Internal(msg.into())
+    }
+}
+
+impl From<mongodb::error::Error> for Error {
+    fn from(e: mongodb::error::Error) -> Self {
+        Self::Db(e)
     }
 }
 

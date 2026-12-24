@@ -1,65 +1,76 @@
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::Value;
 
-use crate::auth::{AuthUser, bearer_token, verify_token};
+use crate::auth::{self, AuthUser};
 use crate::error::ApiError;
 use crate::state::{AppState, UpstreamKind};
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
+/// En-têtes de requête transmis à l'amont.
+const FORWARDED: [HeaderName; 3] = [
+    header::CONTENT_TYPE,
+    header::CONTENT_ENCODING,
+    header::ACCEPT,
+];
+
+/// En-têtes de réponse transmis au client, en plus du type de contenu.
+const RETURNED: [HeaderName; 5] = [
+    header::CONTENT_DISPOSITION,
+    header::CONTENT_ENCODING,
+    header::LOCATION,
+    header::RETRY_AFTER,
+    header::SET_COOKIE,
+];
+
+/// Routes d'ingestion Sentry : `/{projet}/{point d'entrée}/`.
+const SENTRY_INGEST: [&str; 8] = [
+    "store", "envelope", "minidump", "security", "event", "chromium", "nel", "profile",
+];
+
+/// Qui appelle un amont.
+enum Caller<'a> {
+    User(&'a AuthUser),
+    /// SDK Sentry : authentifié par la clé publique du projet, jamais par le
+    /// jeton du serveur.
+    SentrySdk,
+}
+
 pub async fn socle(State(state): State<AppState>, auth: AuthUser, request: Request) -> Response {
-    forward(&state, &auth, UpstreamKind::Socle, "/api/v1/socle", request).await
+    relay(&state, &auth, UpstreamKind::Socle, "/api/v1/socle", request).await
 }
 
 pub async fn sentry(State(state): State<AppState>, request: Request) -> Response {
-    let auth = if is_sentry_ingest_path(request.uri().path()) {
-        AuthUser {
-            username: "sentry-ingest".to_string(),
-            name: "Sentry ingest".to_string(),
-            roles: vec!["admin".to_string()],
-        }
-    } else {
-        match bearer_token(request.headers())
-            .and_then(|token| verify_token(&state.config, &token))
-            .map(AuthUser::from_claims)
-        {
-            Ok(auth) => auth,
-            Err(error) => return error.into_response(),
-        }
-    };
-    forward(
-        &state,
-        &auth,
-        UpstreamKind::Sentry,
-        "/api/v1/sentry",
-        request,
-    )
-    .await
+    const PREFIX: &str = "/api/v1/sentry";
+    if is_sentry_ingest(request.method(), request.uri().path(), PREFIX) {
+        let caller = Caller::SentrySdk;
+        return forward(&state, caller, UpstreamKind::Sentry, PREFIX, request).await;
+    }
+    match auth::session(&state.config, request.headers()).map(AuthUser::from) {
+        Ok(user) => relay(&state, &user, UpstreamKind::Sentry, PREFIX, request).await,
+        Err(error) => error.into_response(),
+    }
 }
 
-fn is_sentry_ingest_path(path: &str) -> bool {
-    let relative = path
-        .strip_prefix("/api/v1/sentry/")
-        .unwrap_or_default()
-        .trim_start_matches('/');
-    let mut segments = relative.split('/');
-    let _project = segments.next();
-    matches!(
-        segments.next(),
-        Some(
-            "store"
-                | "envelope"
-                | "minidump"
-                | "security"
-                | "event"
-                | "chromium"
-                | "nel"
-                | "profile"
-        )
-    )
+/// Seul l'envoi d'événements d'un projet est public. L'identifiant du projet
+/// est numérique : `/organizations/security/…` reste une route d'API.
+fn is_sentry_ingest(method: &Method, path: &str, prefix: &str) -> bool {
+    if !matches!(*method, Method::POST | Method::OPTIONS) {
+        return false;
+    }
+    let Some(relative) = path.strip_prefix(prefix) else {
+        return false;
+    };
+    let segments: Vec<&str> = relative.trim_matches('/').split('/').collect();
+    let [project, endpoint] = segments[..] else {
+        return false;
+    };
+    !project.is_empty()
+        && project.bytes().all(|b| b.is_ascii_digit())
+        && SENTRY_INGEST.contains(&endpoint)
 }
 
 pub async fn prometheus(
@@ -67,25 +78,13 @@ pub async fn prometheus(
     auth: AuthUser,
     request: Request,
 ) -> Response {
-    forward(
-        &state,
-        &auth,
-        UpstreamKind::Prometheus,
-        "/api/v1/observability/prometheus",
-        request,
-    )
-    .await
+    let prefix = "/api/v1/observability/prometheus";
+    relay(&state, &auth, UpstreamKind::Prometheus, prefix, request).await
 }
 
 pub async fn grafana(State(state): State<AppState>, auth: AuthUser, request: Request) -> Response {
-    forward(
-        &state,
-        &auth,
-        UpstreamKind::Grafana,
-        "/api/v1/observability/grafana",
-        request,
-    )
-    .await
+    let prefix = "/api/v1/observability/grafana";
+    relay(&state, &auth, UpstreamKind::Grafana, prefix, request).await
 }
 
 pub async fn alertmanager(
@@ -93,24 +92,28 @@ pub async fn alertmanager(
     auth: AuthUser,
     request: Request,
 ) -> Response {
-    forward(
-        &state,
-        &auth,
-        UpstreamKind::Alertmanager,
-        "/api/v1/observability/alertmanager",
-        request,
-    )
-    .await
+    let prefix = "/api/v1/observability/alertmanager";
+    relay(&state, &auth, UpstreamKind::Alertmanager, prefix, request).await
 }
 
-async fn forward(
+async fn relay(
     state: &AppState,
-    auth: &AuthUser,
+    user: &AuthUser,
     kind: UpstreamKind,
     prefix: &str,
     request: Request,
 ) -> Response {
-    match forward_inner(state, auth, kind, prefix, request).await {
+    forward(state, Caller::User(user), kind, prefix, request).await
+}
+
+async fn forward(
+    state: &AppState,
+    caller: Caller<'_>,
+    kind: UpstreamKind,
+    prefix: &str,
+    request: Request,
+) -> Response {
+    match forward_inner(state, caller, kind, prefix, request).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
@@ -118,24 +121,21 @@ async fn forward(
 
 async fn forward_inner(
     state: &AppState,
-    auth: &AuthUser,
+    caller: Caller<'_>,
     kind: UpstreamKind,
     prefix: &str,
     request: Request,
 ) -> Result<Response, ApiError> {
     let method = request.method().clone();
-    if !is_safe_method(&method) && !auth.can_write(&state.config.write_roles) {
-        return Err(ApiError::forbidden(format!(
-            "le rôle « {} » ne permet pas les opérations d'écriture ({})",
-            auth.roles.join(", "),
-            method
-        )));
+    if let Caller::User(user) = &caller
+        && !is_safe_method(&method)
+    {
+        ensure_can_write(user, &state.config.write_roles)?;
     }
 
     let path = extract_path(request.uri().path(), prefix)?;
     let query = request.uri().query().unwrap_or_default().to_string();
-    let content_type = request.headers().get(header::CONTENT_TYPE).cloned();
-    let cookie = request.headers().get(header::COOKIE).cloned();
+    let headers = request_headers(request.headers(), &caller);
     let body = to_bytes(request.into_body(), MAX_BODY_BYTES)
         .await
         .map_err(|error| ApiError::bad_request(format!("corps de requête illisible : {error}")))?;
@@ -145,89 +145,89 @@ async fn forward_inner(
     })?;
 
     let url = upstream_url(upstream, &path, &query);
-    let mut builder = state.http.request(method.clone(), &url);
-    if !upstream.token.trim().is_empty() {
+    let mut builder = state.http.request(method, &url).headers(headers);
+    if matches!(caller, Caller::User(_)) && !upstream.token.trim().is_empty() {
         builder = builder.bearer_auth(&upstream.token);
-    }
-    if let Some(content_type) = content_type {
-        builder = builder.header(header::CONTENT_TYPE, content_type);
-    }
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
     }
     if !body.is_empty() {
         builder = builder.body(body);
     }
 
-    let upstream_response = builder.send().await.map_err(|error| {
-        ApiError::bad_gateway(format!("{} injoignable : {error}", kind.label()))
-    })?;
+    let upstream_response = builder
+        .send()
+        .await
+        .map_err(|error| unreachable_upstream(kind, &error))?;
 
-    let status = StatusCode::from_u16(upstream_response.status().as_u16())
-        .unwrap_or(StatusCode::BAD_GATEWAY);
-    let response_content_type = upstream_response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("application/json")
-        .to_string();
-    let content_disposition = upstream_response
-        .headers()
-        .get(header::CONTENT_DISPOSITION)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let location = upstream_response
-        .headers()
-        .get(header::LOCATION)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let set_cookies = upstream_response
-        .headers()
-        .get_all(header::SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    let bytes = upstream_response.bytes().await.map_err(|error| {
-        ApiError::bad_gateway(format!("réponse {} illisible : {error}", kind.label()))
-    })?;
-
-    let mut response = Response::builder()
-        .status(status)
-        .body(Body::from(bytes))
-        .map_err(|error| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("réponse impossible : {error}"),
-            )
-        })?;
-    response.headers_mut().insert(
+    let status = upstream_response.status();
+    let mut headers = HeaderMap::new();
+    headers.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_str(&response_content_type)
-            .unwrap_or_else(|_| HeaderValue::from_static("application/json")),
+        upstream_response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .cloned()
+            .unwrap_or_else(|| HeaderValue::from_static("application/json")),
     );
-    if let Some(disposition) = content_disposition
-        && let Ok(value) = HeaderValue::from_str(&disposition)
-    {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_DISPOSITION, value);
-    }
-    if let Some(location) = location
-        && let Ok(value) = HeaderValue::from_str(&location)
-    {
-        response.headers_mut().insert(header::LOCATION, value);
-    }
-    for cookie in set_cookies {
-        if let Ok(value) = HeaderValue::from_str(&cookie) {
-            response.headers_mut().append(header::SET_COOKIE, value);
-        }
-    }
-    Ok(response)
+    copy_headers(upstream_response.headers(), &RETURNED, &mut headers);
+    let bytes = upstream_response
+        .bytes()
+        .await
+        .map_err(|error| unreachable_upstream(kind, &error))?;
+    Ok((status, headers, Body::from(bytes)).into_response())
 }
 
-fn is_safe_method(method: &Method) -> bool {
+/// L'URL de l'amont est une adresse interne : elle reste dans les journaux.
+fn unreachable_upstream(kind: UpstreamKind, error: &reqwest::Error) -> ApiError {
+    tracing::warn!(amont = kind.label(), "relais impossible : {error}");
+    let reason = if error.is_timeout() {
+        "n'a pas répondu à temps"
+    } else {
+        "est injoignable"
+    };
+    ApiError::bad_gateway(format!("{} {reason}", kind.label()))
+}
+
+fn request_headers(incoming: &HeaderMap, caller: &Caller) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    copy_headers(incoming, &FORWARDED, &mut headers);
+    match caller {
+        Caller::User(_) => copy_headers(incoming, &[header::COOKIE], &mut headers),
+        // Clé du projet, filtrage par origine et version du SDK.
+        Caller::SentrySdk => copy_headers(
+            incoming,
+            &[
+                HeaderName::from_static("x-sentry-auth"),
+                header::ORIGIN,
+                header::REFERER,
+                header::USER_AGENT,
+            ],
+            &mut headers,
+        ),
+    }
+    headers
+}
+
+fn copy_headers(from: &HeaderMap, names: &[HeaderName], to: &mut HeaderMap) {
+    for name in names {
+        for value in from.get_all(name) {
+            to.append(name.clone(), value.clone());
+        }
+    }
+}
+
+pub fn is_safe_method(method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+/// Une écriture exige un des rôles de `AETHERIUM_WRITE_ROLES`.
+pub fn ensure_can_write(user: &AuthUser, write_roles: &[String]) -> Result<(), ApiError> {
+    if user.can_write(write_roles) {
+        return Ok(());
+    }
+    Err(ApiError::forbidden(format!(
+        "le rôle « {} » ne permet pas les opérations d'écriture",
+        user.roles.join(", ")
+    )))
 }
 
 fn extract_path(uri_path: &str, prefix: &str) -> Result<String, ApiError> {
@@ -261,42 +261,33 @@ pub async fn upstream_json(
     state: &AppState,
     kind: UpstreamKind,
     path: &str,
-    query: &[(&str, String)],
 ) -> Result<Value, String> {
     let upstream = state
         .upstream(kind)
         .ok_or_else(|| format!("l'API {} n'est pas configurée", kind.label()))?;
-    let url = upstream_url(upstream, path, "");
-    let mut request = state.http.get(url);
+    let mut request = state.http.get(upstream_url(upstream, path, ""));
     if !upstream.token.trim().is_empty() {
         request = request.bearer_auth(&upstream.token);
-    }
-    if !query.is_empty() {
-        request = request.query(query);
     }
     let response = request
         .send()
         .await
-        .map_err(|error| format!("{} injoignable : {error}", kind.label()))?;
+        .map_err(|error| unreachable_upstream(kind, &error).message)?;
     let status = response.status();
     let body = response
         .text()
         .await
-        .map_err(|error| format!("réponse {} illisible : {error}", kind.label()))?;
+        .map_err(|error| unreachable_upstream(kind, &error).message)?;
     if !status.is_success() {
         return Err(format!(
             "{} a répondu {} : {}",
             kind.label(),
             status.as_u16(),
-            truncate(&body, 300)
+            body.chars().take(300).collect::<String>()
         ));
     }
     serde_json::from_str(&body)
         .map_err(|error| format!("réponse {} non JSON : {error}", kind.label()))
-}
-
-fn truncate(value: &str, max_chars: usize) -> String {
-    value.chars().take(max_chars).collect()
 }
 
 #[cfg(test)]
@@ -347,5 +338,37 @@ mod tests {
             extract_path("/api/v1/sentry/organizations", "/api/v1/sentry").unwrap(),
             "organizations"
         );
+    }
+
+    #[test]
+    fn only_project_ingestion_is_public() {
+        let public = |method: Method, path: &str| {
+            is_sentry_ingest(&method, &format!("/api/v1/sentry{path}"), "/api/v1/sentry")
+        };
+        assert!(public(Method::POST, "/42/envelope/"));
+        assert!(public(Method::POST, "/42/store"));
+        assert!(public(Method::OPTIONS, "/42/envelope/"));
+        // Une organisation nommée « security » ou « event » reste protégée.
+        assert!(!public(Method::GET, "/organizations/security/"));
+        assert!(!public(Method::POST, "/organizations/security/"));
+        assert!(!public(Method::POST, "/teams/event/members/"));
+        assert!(!public(Method::GET, "/42/envelope/"));
+        assert!(!public(Method::DELETE, "/42/store/"));
+        assert!(!public(Method::POST, "/42/store/autre"));
+        assert!(!public(Method::POST, "//store"));
+    }
+
+    #[test]
+    fn sentry_sdk_keeps_its_own_credentials() {
+        let mut incoming = HeaderMap::new();
+        incoming.insert("x-sentry-auth", HeaderValue::from_static("Sentry cle=1"));
+        incoming.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        incoming.insert(header::COOKIE, HeaderValue::from_static("session=1"));
+        incoming.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer x"));
+        let sdk = request_headers(&incoming, &Caller::SentrySdk);
+        assert!(sdk.contains_key("x-sentry-auth"));
+        assert!(sdk.contains_key(header::CONTENT_ENCODING));
+        assert!(!sdk.contains_key(header::COOKIE));
+        assert!(!sdk.contains_key(header::AUTHORIZATION));
     }
 }

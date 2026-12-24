@@ -8,15 +8,20 @@ spec:
   rules:
     - name: check-required-labels
       match:
-        resources:
-          kinds:
-            - Pod
+        any:
+          - resources:
+              kinds: [Pod]
+      # Composants de plateforme, installés avec leurs propres images et labels.
+      # À compléter selon le cluster : un namespace oublié ici est bloqué.
+      exclude:
+        any:
+          - resources:
+              namespaces: [kube-system, kube-node-lease, kyverno, argocd, argo-rollouts, external-secrets, ingress-nginx, istio-system, monitoring, velero]
       validate:
-        message: "Pod must have app, team, owner, and cost-center labels"
+        message: "Pod must have app and team labels"
         pattern:
           metadata:
             labels:
               app: "?*"
+              # Équipe déclarée dans socle.yaml : elle identifie le responsable.
               team: "?*"
-              owner: "?*"
-              cost-center: "?*"

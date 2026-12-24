@@ -82,11 +82,12 @@ impl Engine {
             &p.id,
             self.now(),
         );
-        self.persist_new_incident(p, &incident).await?;
-        Ok(incident)
+        self.persist_new_incident(p, incident).await
     }
 
-    async fn persist_new_incident(&self, p: &Principal, incident: &Incident) -> Result<()> {
+    /// Enregistre l'incident, ou renvoie celui déjà ouvert pour la même
+    /// empreinte (deux alertes identiques peuvent arriver ensemble).
+    async fn persist_new_incident(&self, p: &Principal, incident: Incident) -> Result<Incident> {
         let audit = self.audit(
             p,
             "incident.opened",
@@ -94,17 +95,20 @@ impl Engine {
             incident.severity.as_str(),
             json!({"title": incident.title, "environment": incident.environment, "services": incident.services, "source": incident.source}),
         );
-        self.store.insert_incident(incident, audit).await?;
+        if let Some(existing) = self.store.insert_incident(&incident, audit).await? {
+            return Ok(existing);
+        }
         self.notify(incident_event(
-            incident,
+            &incident,
             "incident.opened",
             format!(
                 "[{}] {}",
                 incident.severity.as_str().to_uppercase(),
                 incident.title
             ),
-        ));
-        Ok(())
+        ))
+        .await;
+        Ok(incident)
     }
 
     /// Ouverture par socle lui-même, dédupliquée par empreinte.
@@ -131,8 +135,7 @@ impl Engine {
         if let Some(op) = operation {
             incident.link_operation(op, &system.id, now);
         }
-        self.persist_new_incident(&system, &incident).await?;
-        Ok(incident)
+        self.persist_new_incident(&system, incident).await
     }
 
     async fn mutate_incident<F>(
@@ -183,7 +186,8 @@ impl Engine {
                             &incident,
                             kind,
                             format!("Incident {} : {}", incident.status.as_str(), incident.title),
-                        ));
+                        ))
+                        .await;
                     }
                     return Ok(incident);
                 }

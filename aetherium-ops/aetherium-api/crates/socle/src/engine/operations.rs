@@ -2,25 +2,28 @@
 //! exécution (avec bail renouvelé et verrous), vérification et retour arrière.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::json;
 use socle_core::CoreError;
 use socle_core::gates::{self, GateDecision, GateInput, GateReport, OpenIncident};
 use socle_core::incident::{IncidentSource, NewIncident, Severity};
 use socle_core::operation::{
-    Action, ApprovalDecision, GateStatus, OpStatus, Operation, OperationKind, OperationRequest,
-    Outcome, Plan, Resolved, Step,
+    Action, ApprovalDecision, GateStatus, Interruption, OpStatus, Operation, OperationKind,
+    OperationRequest, Outcome, Plan, Resolved, Step,
 };
 use socle_core::planner::{self, PlanContext};
 use socle_core::rbac::{Permission, Principal};
 use socle_core::release::Release;
-use socle_core::spec::{Spec, Tier};
+use socle_core::spec::{Policy, Spec, Tier};
 use uuid::Uuid;
 
 use super::Engine;
 use crate::error::{Error, Result};
-use crate::executor::{OpLogger, StepContext, StepData};
+use crate::executor::{OpLogger, StepContext, StepData, StopReason, StopSignal};
 use crate::model::{Deployment, LogLine, OperationFilter, Versioned};
 use crate::notify::Event;
 
@@ -32,6 +35,62 @@ pub struct Prepared {
     pub description: Vec<String>,
     pub report: GateReport,
     pub resolved: Resolved,
+}
+
+/// Essais de clôture d'une opération quand la base ne répond plus.
+const FINISH_ATTEMPTS: u32 = 12;
+const FINISH_PAUSE: Duration = Duration::from_secs(5);
+
+/// Pourquoi une série d'étapes ne va pas à son terme.
+enum Halt {
+    Failed(String),
+    Stopped(StopReason),
+}
+
+/// État d'exécution partagé par les phases d'une même opération.
+struct Progress<'a> {
+    op: &'a Operation,
+    logger: &'a OpLogger,
+    data: StepData,
+    /// Étapes lancées, toutes phases confondues.
+    launched: usize,
+}
+
+/// Résultat à enregistrer pour une opération qui se termine.
+#[derive(Clone)]
+struct Ending {
+    status: OpStatus,
+    message: String,
+    rolled_back: bool,
+    interruption: Option<Interruption>,
+    data: StepData,
+    started: Option<DateTime<Utc>>,
+}
+
+impl Ending {
+    fn new(status: OpStatus, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            rolled_back: false,
+            interruption: None,
+            data: StepData::new(),
+            started: None,
+        }
+    }
+}
+
+/// Surveille une opération en cours : renouvelle son bail et ses verrous,
+/// publie son journal et relaie les demandes d'arrêt.
+struct Supervisor {
+    task: tokio::task::JoinHandle<()>,
+    stop: StopSignal,
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 fn op_resource(op: &Operation) -> String {
@@ -92,18 +151,15 @@ impl Engine {
     async fn latest_snapshot(&self, env: &str, policy: &str) -> Result<Option<String>> {
         let runs = self
             .store
-            .finished_operations(Some(env), &["backup"], policy, 50)
+            .succeeded_operations(env, &["backup"], policy, 50)
             .await?;
-        Ok(runs
-            .into_iter()
-            .filter(|o| o.status == OpStatus::Succeeded)
-            .find_map(|o| {
-                o.outcome.and_then(|out| {
-                    out.data
-                        .get("snapshot")
-                        .and_then(|v| v.as_str().map(str::to_string))
-                })
-            }))
+        Ok(runs.into_iter().find_map(|o| {
+            o.outcome.and_then(|out| {
+                out.data
+                    .get("snapshot")
+                    .and_then(|v| v.as_str().map(str::to_string))
+            })
+        }))
     }
 
     /// Résout le contexte, planifie et évalue les portes.
@@ -188,16 +244,10 @@ impl Engine {
                     None => {
                         let history = self
                             .store
-                            .finished_operations(
-                                Some(env_name),
-                                &["deploy", "rollback"],
-                                service,
-                                100,
-                            )
+                            .succeeded_operations(env_name, &["deploy", "rollback"], service, 100)
                             .await?;
                         let previous = history
                             .iter()
-                            .filter(|o| o.status == OpStatus::Succeeded)
                             .filter_map(|o| o.resolved.release_id.as_deref())
                             .find(|id| *id != cur.id)
                             .ok_or_else(|| {
@@ -387,6 +437,13 @@ impl Engine {
             gates: prepared.report.results.clone(),
             required_approvals: prepared.report.required_approvals,
             approvals: Vec::new(),
+            approval_expires_at: (status == OpStatus::AwaitingApproval).then(|| {
+                now + spec
+                    .policy_for(&req.environment)
+                    .map_or(Policy::DEFAULT_APPROVAL_TIMEOUT, Policy::approval_timeout)
+                    .as_chrono()
+            }),
+            interruption: None,
             resolved: prepared.resolved,
             outcome: (status == OpStatus::Rejected).then(|| Outcome {
                 message: format!(
@@ -444,7 +501,7 @@ impl Engine {
                 ),
             ),
         };
-        self.notify(op_event(&op, event, title));
+        self.notify(op_event(&op, event, title)).await;
         if op.request.emergency {
             let mut e = op_event(
                 &op,
@@ -452,7 +509,7 @@ impl Engine {
                 format!("Procédure d'urgence déclenchée par {}", p.id),
             );
             e.severity = Some(Severity::Sev3);
-            self.notify(e);
+            self.notify(e).await;
         }
         Ok(op)
     }
@@ -535,6 +592,14 @@ impl Engine {
                 .into());
             }
             let now = self.now();
+            let deadline = Self::approval_deadline(&spec, &op);
+            if op.status == OpStatus::AwaitingApproval && deadline <= now {
+                return Err(CoreError::InvalidTransition(format!(
+                    "la demande a expiré le {} : l'opération doit être soumise à nouveau",
+                    socle_core::format_ts(&deadline)
+                ))
+                .into());
+            }
             let ready = op.decide(&p.id, decision, comment, now)?;
             let action = match decision {
                 ApprovalDecision::Approved => "operation.approved",
@@ -569,7 +634,7 @@ impl Engine {
                             )
                         }
                     };
-                    self.notify(op_event(&op, action, title));
+                    self.notify(op_event(&op, action, title)).await;
                     return Ok(op);
                 }
                 Err(Error::Stale(_)) if attempt < 2 => continue,
@@ -579,41 +644,168 @@ impl Engine {
         Err(Error::Stale(format!("opération {id}")))
     }
 
-    /// Annulation par le demandeur ou un administrateur, avant exécution.
+    /// Annulation (avant exécution) ou interruption (pendant), par le
+    /// demandeur ou un administrateur. Une opération interrompue s'arrête à
+    /// l'étape en cours, puis joue son retour arrière.
     pub async fn cancel(&self, p: &Principal, id: &str, reason: &str) -> Result<Operation> {
         let spec = self.spec();
-        let Versioned {
+        let reason = reason.trim();
+        let is_admin = socle_core::rbac::is_allowed(&spec, p, Permission::Admin, None, None);
+        for _ in 0..5 {
+            let Versioned {
+                value: mut op,
+                version,
+            } = self
+                .store
+                .get_operation(id)
+                .await?
+                .ok_or_else(|| CoreError::not_found(format!("opération {id}")))?;
+            if !op.requested_by.eq_ignore_ascii_case(&p.id) && !is_admin {
+                return Err(CoreError::forbidden(
+                    "seul le demandeur ou un administrateur peut annuler",
+                )
+                .into());
+            }
+            let now = self.now();
+            if op.status == OpStatus::Running {
+                if op.interruption.is_some() {
+                    return Ok(op);
+                }
+                let interruption = Interruption {
+                    by: p.id.clone(),
+                    reason: reason.to_string(),
+                    at: now,
+                };
+                let audit = self.audit(
+                    p,
+                    "operation.interrupt_requested",
+                    &op_resource(&op),
+                    "running",
+                    json!({"reason": reason}),
+                );
+                if self
+                    .store
+                    .request_interrupt(id, &interruption, audit)
+                    .await?
+                {
+                    op.interruption = Some(interruption);
+                    return Ok(op);
+                }
+                // Terminée ou interrompue entre-temps : relire.
+                continue;
+            }
+            op.transition(OpStatus::Cancelled, now)?;
+            op.outcome = Some(Outcome {
+                message: if reason.is_empty() {
+                    format!("Annulée par {}", p.id)
+                } else {
+                    format!("Annulée par {} : {reason}", p.id)
+                },
+                ..Outcome::default()
+            });
+            let audit = self.audit(
+                p,
+                "operation.cancelled",
+                &op_resource(&op),
+                "cancelled",
+                json!({"reason": reason}),
+            );
+            match self
+                .store
+                .update_operation(&op, version, vec![audit], None)
+                .await
+            {
+                Ok(_) => {
+                    let mut e = op_event(
+                        &op,
+                        "operation.cancelled",
+                        format!("Opération annulée par {}", p.id),
+                    );
+                    e.text = reason.to_string();
+                    self.notify(e).await;
+                    return Ok(op);
+                }
+                // Réservée par un exécutant entre-temps : l'interrompre.
+                Err(Error::Stale(_)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Stale(format!("opération {id}")))
+    }
+
+    /// Échéance d'une demande d'approbation (les opérations soumises par une
+    /// version antérieure n'en portent pas).
+    fn approval_deadline(spec: &Spec, op: &Operation) -> DateTime<Utc> {
+        op.approval_expires_at.unwrap_or_else(|| {
+            op.created_at
+                + spec
+                    .policy_for(op.environment())
+                    .map_or(Policy::DEFAULT_APPROVAL_TIMEOUT, Policy::approval_timeout)
+                    .as_chrono()
+        })
+    }
+
+    /// Clôt les demandes restées sans approbation après leur échéance.
+    pub async fn expire_approvals(&self) -> Result<usize> {
+        let spec = self.spec();
+        let system = Principal::system("scheduler");
+        let now = self.now();
+        let mut expired = 0;
+        for Versioned {
             value: mut op,
             version,
-        } = self
-            .store
-            .get_operation(id)
-            .await?
-            .ok_or_else(|| CoreError::not_found(format!("opération {id}")))?;
-        let is_admin = socle_core::rbac::is_allowed(&spec, p, Permission::Admin, None, None);
-        if op.requested_by != p.id && !is_admin {
-            return Err(CoreError::forbidden(
-                "seul le demandeur ou un administrateur peut annuler",
-            )
-            .into());
+        } in self.store.awaiting_approval().await?
+        {
+            let deadline = Self::approval_deadline(&spec, &op);
+            if deadline > now {
+                continue;
+            }
+            op.transition(OpStatus::Cancelled, now)?;
+            op.outcome = Some(Outcome {
+                message: format!(
+                    "Expirée : {} approbation(s) sur {} avant le {}",
+                    op.approvals_granted(),
+                    op.required_approvals,
+                    socle_core::format_ts(&deadline)
+                ),
+                ..Outcome::default()
+            });
+            let audit = self.audit(
+                &system,
+                "operation.expired",
+                &op_resource(&op),
+                "cancelled",
+                json!({
+                    "deadline": deadline,
+                    "approvals": op.approvals_granted(),
+                    "required": op.required_approvals,
+                }),
+            );
+            match self
+                .store
+                .update_operation(&op, version, vec![audit], None)
+                .await
+            {
+                Ok(_) => {
+                    expired += 1;
+                    self.notify(op_event(
+                        &op,
+                        "operation.expired",
+                        format!(
+                            "Demande expirée sans approbation : {} de {} en {}",
+                            op.kind().label(),
+                            op.request.action.subject(),
+                            op.environment()
+                        ),
+                    ))
+                    .await;
+                }
+                // Approuvée ou annulée entre-temps.
+                Err(Error::Stale(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
-        let now = self.now();
-        op.transition(OpStatus::Cancelled, now)?;
-        op.outcome = Some(Outcome {
-            message: format!("Annulée par {} : {}", p.id, reason.trim()),
-            ..Outcome::default()
-        });
-        let audit = self.audit(
-            p,
-            "operation.cancelled",
-            &op_resource(&op),
-            "cancelled",
-            json!({"reason": reason}),
-        );
-        self.store
-            .update_operation(&op, version, vec![audit], None)
-            .await?;
-        Ok(op)
+        Ok(expired)
     }
 
     // -----------------------------------------------------------------------
@@ -703,84 +895,127 @@ impl Engine {
 
     async fn run_steps(
         &self,
+        progress: &mut Progress<'_>,
         steps: &[Step],
-        op: &Operation,
-        logger: &OpLogger,
-        data: &mut StepData,
         phase: &str,
-    ) -> std::result::Result<(), String> {
+        stop: &StopSignal,
+    ) -> std::result::Result<(), Halt> {
+        let logger = progress.logger;
         for (i, step) in steps.iter().enumerate() {
+            if let Some(reason) = stop.reason() {
+                return Err(Halt::Stopped(reason));
+            }
             let label = format!("{phase} {}/{} — {}", i + 1, steps.len(), step.name);
             logger.log("info", &label, &step.action.describe()).await;
             let ctx = StepContext {
-                operation_id: &op.id,
+                operation_id: &progress.op.id,
                 label: &label,
                 logger,
+                data: &progress.data,
+                stop,
             };
-            match self.runner.run(step, &ctx).await {
+            progress.launched += 1;
+            let result = self.runner.run(step, &ctx).await;
+            match result {
                 Ok(out) => {
-                    data.extend(out);
+                    progress.data.extend(out);
                     logger.log("info", &label, "terminé").await;
                 }
                 Err(e) => {
+                    if let Some(reason) = stop.reason() {
+                        logger.log("warn", &label, &e).await;
+                        return Err(Halt::Stopped(reason));
+                    }
                     logger.log("error", &label, &e).await;
-                    return Err(format!("{} : {e}", step.name));
+                    return Err(Halt::Failed(format!("{} : {e}", step.name)));
                 }
             }
         }
         Ok(())
     }
 
-    fn spawn_heartbeat(&self, op_id: String, holder: String) -> tokio::task::JoinHandle<()> {
+    fn supervise(&self, op_id: String, holder: String, logger: Arc<OpLogger>) -> Supervisor {
+        let (request, stop) = StopSignal::channel();
         let store = self.store.clone();
         let clock = self.clock.clone();
         let worker = self.cfg.worker_id.clone();
         let lease = self.cfg.lease;
         let lease_ms = i64::try_from(lease.as_millis()).unwrap_or(120_000);
-        tokio::spawn(async move {
+        let pause = self.cfg.supervision.min(lease / 6);
+        let task = tokio::spawn(async move {
+            let mut renewed = Instant::now();
             loop {
-                tokio::time::sleep(lease / 3).await;
-                let until = clock().timestamp_millis() + lease_ms;
-                if let Err(e) = store.renew_lease(&op_id, &worker, until).await {
-                    tracing::warn!(operation = %op_id, "renouvellement du bail impossible : {e}");
+                tokio::time::sleep(pause).await;
+                logger.flush().await;
+                if request.borrow().is_none() {
+                    match store.interruption(&op_id).await {
+                        Ok(Some(i)) => {
+                            request.send_replace(Some(StopReason::Interrupted(i)));
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::warn!(operation = %op_id, "lecture des demandes d'arrêt : {e}");
+                        }
+                    }
                 }
-                let _ = store.renew_locks(&holder, until).await;
+                if renewed.elapsed() < lease / 3 {
+                    continue;
+                }
+                let started = Instant::now();
+                let until = clock().timestamp_millis() + lease_ms;
+                let lost = match store.renew_lease(&op_id, &worker, until).await {
+                    Ok(true) => {
+                        renewed = started;
+                        if let Err(e) = store.renew_locks(&holder, until).await {
+                            tracing::warn!(operation = %op_id, "renouvellement des verrous : {e}");
+                        }
+                        false
+                    }
+                    Ok(false) => true,
+                    Err(e) => {
+                        tracing::warn!(operation = %op_id, "renouvellement du bail impossible : {e}");
+                        // S'arrêter avant l'échéance : une autre instance peut
+                        // conclure à notre place dès l'expiration.
+                        renewed.elapsed() >= lease - lease / 6
+                    }
+                };
+                if lost {
+                    tracing::error!(operation = %op_id, "bail perdu : arrêt de l'exécution");
+                    request.send_replace(Some(StopReason::LeaseLost));
+                    return;
+                }
             }
-        })
+        });
+        Supervisor { task, stop }
     }
 
     async fn run_claimed(&self, id: &str) -> Result<Operation> {
         let spec = self.spec();
-        let Versioned {
-            value: mut op,
-            mut version,
-        } = self
+        let Versioned { value: op, version } = self
             .store
             .get_operation(id)
             .await?
             .ok_or_else(|| CoreError::not_found(format!("opération {id}")))?;
         let system = Principal::system(&format!("worker:{}", self.cfg.worker_id));
 
-        // 1. Intégrité du plan persisté, puis portes sensibles au temps.
+        // 1. Interruption demandée avant le début, intégrité du plan
+        //    persisté, puis portes sensibles au temps.
+        if let Some(interruption) = op.interruption.clone() {
+            let mut ending = Ending::new(
+                OpStatus::Cancelled,
+                format!("{} avant sa première étape", interruption.describe()),
+            );
+            ending.interruption = Some(interruption);
+            return self.finish(&spec, op, version, &system, ending).await;
+        }
         let problem = if op.plan.hash() != op.plan_hash {
             Some("intégrité du plan compromise (empreinte différente)".to_string())
         } else {
             self.recheck(&spec, &op).await?
         };
         if let Some(reason) = problem {
-            return self
-                .finish(
-                    &spec,
-                    op,
-                    version,
-                    &system,
-                    OpStatus::Failed,
-                    format!("Non exécutée : {reason}"),
-                    false,
-                    StepData::new(),
-                    None,
-                )
-                .await;
+            let ending = Ending::new(OpStatus::Failed, format!("Non exécutée : {reason}"));
+            return self.finish(&spec, op, version, &system, ending).await;
         }
 
         // 2. Verrous (non bloquants ; nouvel essai différé si occupés).
@@ -807,18 +1042,39 @@ impl Engine {
             return Ok(self.store.get_operation(id).await?.map_or(op, |v| v.value));
         }
 
-        // 3. Démarrage.
+        // 3. Exécution ; les verrous sont rendus quel qu'en soit le résultat.
+        let result = self
+            .run_locked(&spec, op, version, &system, holder.clone())
+            .await;
+        if let Err(e) = self.store.release_locks(&holder).await {
+            tracing::warn!(operation = %id, "verrous non rendus (ils expireront) : {e}");
+        }
+        result
+    }
+
+    async fn run_locked(
+        &self,
+        spec: &Spec,
+        mut op: Operation,
+        version: i64,
+        system: &Principal,
+        holder: String,
+    ) -> Result<Operation> {
+        let logger = Arc::new(OpLogger::new(self.store.clone(), &op.id).await?);
+        let supervisor = self.supervise(op.id.clone(), holder, Arc::clone(&logger));
+        let stop = supervisor.stop.clone();
+
         let started = self.now();
         op.started_at = Some(started);
         op.updated_at = started;
         let audit = self.audit(
-            &system,
+            system,
             "operation.started",
             &op_resource(&op),
             "running",
             json!({"worker": self.cfg.worker_id}),
         );
-        version = self
+        let version = self
             .store
             .update_operation(&op, version, vec![audit], None)
             .await?;
@@ -830,105 +1086,217 @@ impl Engine {
                 op.kind().label(),
                 op.request.action.subject()
             ),
-        ));
-        let heartbeat = self.spawn_heartbeat(op.id.clone(), holder.clone());
-
-        // 4. Exécution, vérification, compensation.
-        let logger = OpLogger::new(self.store.clone(), &op.id).await?;
+        ))
+        .await;
         logger.log("info", "début", &op.plan.summary).await;
-        let mut data = StepData::new();
+
+        let mut progress = Progress {
+            op: &op,
+            logger: &logger,
+            data: StepData::new(),
+            launched: 0,
+        };
+        let ending = self.execute_plan(spec, &mut progress, &stop).await;
+        let Some(mut ending) = ending else {
+            logger
+                .log(
+                    "error",
+                    "fin",
+                    "bail perdu : exécution abandonnée sans retour arrière",
+                )
+                .await;
+            logger.flush().await;
+            return Err(CoreError::Conflict(format!(
+                "opération {} : bail perdu, exécution abandonnée (vérifiez l'état réel)",
+                op.id
+            ))
+            .into());
+        };
+        ending.started = Some(started);
+        ending.data = progress.data;
+        let level = if ending.status == OpStatus::Succeeded {
+            "info"
+        } else {
+            "error"
+        };
+        logger.log(level, "fin", &ending.message).await;
+        logger.flush().await;
+
+        // Le bail reste renouvelé pendant la clôture : une base momentanément
+        // injoignable ne doit pas faire perdre le résultat d'une opération.
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match self
+                .finish(spec, op.clone(), version, system, ending.clone())
+                .await
+            {
+                Err(Error::Db(e)) if attempt < FINISH_ATTEMPTS => {
+                    tracing::warn!(operation = %op.id, "clôture impossible, nouvel essai : {e}");
+                    tokio::time::sleep(FINISH_PAUSE).await;
+                }
+                // Un essai précédent a pu aboutir sans que la réponse arrive.
+                Err(Error::Stale(e)) if attempt > 1 => {
+                    return match self.store.get_operation(&op.id).await? {
+                        Some(v) if v.value.status == ending.status => Ok(v.value),
+                        _ => Err(Error::Stale(e)),
+                    };
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Exécution, vérification, compensation puis clôture. `None` si le bail
+    /// est perdu : plus rien ne doit être modifié ni enregistré d'ici.
+    async fn execute_plan(
+        &self,
+        spec: &Spec,
+        progress: &mut Progress<'_>,
+        stop: &StopSignal,
+    ) -> Option<Ending> {
+        let op = progress.op;
+        let plan = &op.plan;
         let mut result = self
-            .run_steps(&op.plan.steps, &op, &logger, &mut data, "exécution")
+            .run_steps(progress, &plan.steps, "exécution", stop)
             .await;
-        if result.is_ok() && !op.plan.verify.is_empty() {
+        if result.is_ok() {
             result = self
-                .run_steps(&op.plan.verify, &op, &logger, &mut data, "vérification")
+                .run_steps(progress, &plan.verify, "vérification", stop)
                 .await;
         }
+        let mut too_late = false;
+        if result.is_ok()
+            && let Ok(Some(interruption)) = self.store.interruption(&op.id).await
+        {
+            // Demande arrivée pendant ou après la dernière étape.
+            if plan.rollback.is_empty() {
+                too_late = true;
+            } else {
+                result = Err(Halt::Stopped(StopReason::Interrupted(interruption)));
+            }
+        }
+
         let auto_rollback = spec
             .policy_for(op.environment())
             .map(|p| p.auto_rollback)
             .unwrap_or(true);
-        let (status, message, rolled_back) = match result {
-            Ok(()) => (OpStatus::Succeeded, "Opération réussie".to_string(), false),
-            Err(err) if auto_rollback && !op.plan.rollback.is_empty() => {
-                logger
-                    .log(
-                        "warn",
-                        "retour arrière",
-                        &format!("échec : {err} — retour arrière automatique"),
+        let after = stop.lease_only();
+        let mut ending = match result {
+            Ok(()) if too_late => Ending::new(
+                OpStatus::Succeeded,
+                "Opération réussie (demande d'interruption arrivée après la dernière étape)",
+            ),
+            Ok(()) => Ending::new(OpStatus::Succeeded, "Opération réussie"),
+            Err(Halt::Stopped(StopReason::LeaseLost)) => return None,
+            Err(Halt::Stopped(StopReason::Interrupted(interruption))) => {
+                let who = interruption.describe();
+                let mut ending = if progress.launched == 0 {
+                    Ending::new(
+                        OpStatus::Cancelled,
+                        format!("{who} avant sa première étape"),
                     )
-                    .await;
-                match self
-                    .run_steps(&op.plan.rollback, &op, &logger, &mut data, "retour arrière")
-                    .await
-                {
-                    Ok(()) => (
-                        OpStatus::RolledBack,
-                        format!("Échec ({err}) : état précédent rétabli automatiquement"),
-                        true,
-                    ),
-                    Err(e2) => (
+                } else if plan.rollback.is_empty() {
+                    Ending::new(
                         OpStatus::Failed,
-                        format!("Échec ({err}) ; le retour arrière a également échoué : {e2}"),
-                        false,
-                    ),
-                }
+                        format!(
+                            "{who} : aucun retour arrière n'est prévu pour cette opération, \
+                             vérifiez l'état réel"
+                        ),
+                    )
+                } else {
+                    // Demandé explicitement : joué même si la politique
+                    // désactive le retour arrière automatique.
+                    self.compensate(progress, &after, &who).await?
+                };
+                ending.interruption = Some(interruption);
+                ending
             }
-            Err(err) => (OpStatus::Failed, format!("Échec : {err}"), false),
+            Err(Halt::Failed(err)) if auto_rollback && !plan.rollback.is_empty() => {
+                self.compensate(progress, &after, &format!("Échec ({err})"))
+                    .await?
+            }
+            Err(Halt::Failed(err)) => Ending::new(OpStatus::Failed, format!("Échec : {err}")),
         };
-        for file in &op.plan.cleanup {
+
+        for step in &plan.finally {
+            match self
+                .run_steps(progress, std::slice::from_ref(step), "clôture", &after)
+                .await
+            {
+                Ok(()) => {}
+                Err(Halt::Failed(e)) => ending
+                    .message
+                    .push_str(&format!(" ; clôture incomplète : {e}")),
+                Err(Halt::Stopped(_)) => return None,
+            }
+        }
+        for file in &plan.cleanup {
             if socle_core::names::is_safe_relative_path(file) {
                 let _ = tokio::fs::remove_file(self.cfg.repo_root.join(file)).await;
             }
         }
-        logger
-            .log(
-                if status == OpStatus::Succeeded {
-                    "info"
-                } else {
-                    "error"
-                },
-                "fin",
-                &message,
-            )
-            .await;
-        logger.flush().await;
-        heartbeat.abort();
+        Some(ending)
+    }
 
-        let result = self
-            .finish(
-                &spec,
-                op,
-                version,
-                &system,
-                status,
-                message,
-                rolled_back,
-                data,
-                Some(started),
+    async fn compensate(
+        &self,
+        progress: &mut Progress<'_>,
+        stop: &StopSignal,
+        cause: &str,
+    ) -> Option<Ending> {
+        progress
+            .logger
+            .log(
+                "warn",
+                "retour arrière",
+                &format!("{cause} : retour arrière"),
             )
             .await;
-        self.store.release_locks(&holder).await?;
-        result
+        let steps = &progress.op.plan.rollback;
+        match self
+            .run_steps(progress, steps, "retour arrière", stop)
+            .await
+        {
+            Ok(()) => {
+                let mut ending = Ending::new(
+                    OpStatus::RolledBack,
+                    format!("{cause} : état précédent rétabli"),
+                );
+                ending.rolled_back = true;
+                Some(ending)
+            }
+            Err(Halt::Failed(e)) => Some(Ending::new(
+                OpStatus::Failed,
+                format!("{cause} ; le retour arrière a également échoué : {e}"),
+            )),
+            Err(Halt::Stopped(_)) => None,
+        }
     }
 
     /// Clôture une opération : statut terminal, résultat, déploiement,
     /// incident éventuel, audit et notifications.
-    #[allow(clippy::too_many_arguments)]
     async fn finish(
         &self,
         spec: &Spec,
         mut op: Operation,
         version: i64,
         actor: &Principal,
-        status: OpStatus,
-        message: String,
-        rolled_back: bool,
-        mut data: StepData,
-        started: Option<chrono::DateTime<chrono::Utc>>,
+        ending: Ending,
     ) -> Result<Operation> {
+        let Ending {
+            status,
+            message,
+            rolled_back,
+            interruption,
+            mut data,
+            started,
+        } = ending;
         let now = self.now();
+        let interrupted = interruption.is_some();
+        if interrupted {
+            op.interruption = interruption;
+        }
         op.transition(status, now)?;
         if status == OpStatus::Succeeded {
             for (k, v) in &op.plan.outputs {
@@ -974,7 +1342,11 @@ impl Engine {
             .environment(op.environment())
             .map(|e| e.tier == Tier::Production)
             .unwrap_or(false);
+        // Une interruption voulue dont le retour arrière a réussi n'est pas un
+        // incident.
+        let expected = interrupted && (rolled_back || status == OpStatus::Cancelled);
         if status != OpStatus::Succeeded
+            && !expected
             && production
             && matches!(
                 kind,
@@ -1051,6 +1423,14 @@ impl Engine {
             .await?;
 
         let (event, title) = match status {
+            _ if interrupted => (
+                "operation.interrupted",
+                format!(
+                    "{} interrompue : {}",
+                    kind.label(),
+                    op.request.action.subject()
+                ),
+            ),
             OpStatus::Succeeded => (
                 "operation.succeeded",
                 format!("{} réussie : {}", kind.label(), op.request.action.subject()),
@@ -1076,7 +1456,7 @@ impl Engine {
         if let Some(o) = &op.outcome {
             e.text = o.message.clone();
         }
-        self.notify(e);
+        self.notify(e).await;
         if drift {
             let mut e = op_event(
                 &op,
@@ -1088,7 +1468,7 @@ impl Engine {
                 ),
             );
             e.severity = Some(Severity::Sev4);
-            self.notify(e);
+            self.notify(e).await;
         }
         Ok(op)
     }
@@ -1107,22 +1487,16 @@ impl Engine {
             if op.status != OpStatus::Running {
                 continue;
             }
-            let res = self
-                .finish(
-                    &spec,
-                    op,
-                    version,
-                    &system,
-                    OpStatus::Failed,
-                    "Exécution interrompue (perte du worker) : vérifiez l'état réel avant de relancer".into(),
-                    false,
-                    StepData::new(),
-                    None,
-                )
-                .await;
-            self.store.release_locks_for_operation(&id).await?;
-            if res.is_ok() {
-                n += 1;
+            let ending = Ending::new(
+                OpStatus::Failed,
+                "Exécution interrompue (perte du worker) : vérifiez l'état réel avant de relancer",
+            );
+            match self.finish(&spec, op, version, &system, ending).await {
+                Ok(_) => {
+                    self.store.release_locks_for_operation(&id).await?;
+                    n += 1;
+                }
+                Err(e) => tracing::warn!(operation = %id, "clôture d'un bail expiré : {e}"),
             }
         }
         Ok(n)

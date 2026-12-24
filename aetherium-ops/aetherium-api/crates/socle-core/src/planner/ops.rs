@@ -17,6 +17,7 @@ pub(super) fn plan_patch(ctx: &PlanContext<'_>, target_name: &str) -> Result<Pla
         ))
     })?;
     let mut steps = Vec::new();
+    let mut finally = Vec::new();
     if let Some(am) = &ctx.spec.observability.alertmanager_url {
         let mut matchers = ctx.spec.environment(env)?.alert_labels.clone();
         if matchers.is_empty() {
@@ -32,6 +33,14 @@ pub(super) fn plan_patch(ctx: &PlanContext<'_>, target_name: &str) -> Result<Pla
                     "socle : correctifs {target_name} (opération {})",
                     ctx.operation_id
                 ),
+            },
+        });
+        // La durée du silence n'est qu'un filet : il masque toutes les alertes
+        // de l'environnement et doit tomber dès la fin de l'intervention.
+        finally.push(Step {
+            name: "Levée du silence des alertes".into(),
+            action: StepAction::ExpireSilence {
+                alertmanager_url: am.clone(),
             },
         });
     }
@@ -62,6 +71,7 @@ pub(super) fn plan_patch(ctx: &PlanContext<'_>, target_name: &str) -> Result<Pla
             }
         ),
         steps,
+        finally,
         locks: vec![format!("target:{target_name}")],
         ..Plan::default()
     })

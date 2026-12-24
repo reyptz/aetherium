@@ -1,51 +1,93 @@
-//! Moteur Shinra embarqué (port du prototype FastAPI `apps/shinra/src-engine`).
+//! Moteur Shinra embarqué : leurres (honeypots), événements de l'agent eBPF,
+//! artefacts et recherche d'indices.
+//!
+//! La passerelle authentifie chaque requête et applique [`authorize`] avant
+//! d'entrer dans ce routeur.
 
 pub mod docker;
 pub mod rag;
 pub mod store;
 
-use crate::auth::{AuthUser, bearer_token, verify_token};
-use crate::config::Config;
-use crate::error::ApiError;
-use axum::Json;
-use axum::Router;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{FromRequestParts, Path, Query, State};
-use axum::http::request::Parts;
-use axum::response::Response;
+use axum::http::{Method, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
+use axum::{Extension, Router};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::Arc;
 use tokio::sync::broadcast;
 
+use crate::auth::{AGENT_ROLE, AuthUser};
+use crate::config::Config;
+use crate::error::ApiError;
+use crate::extract::{Json, Path, Query};
+use crate::proxy::{ensure_can_write, is_safe_method};
+
+/// Événements acceptés par requête d'ingestion.
+const MAX_BATCH: usize = 500;
+
 pub struct ShinraState {
-    pub pool: mongodb::Database,
+    pub db: mongodb::Database,
     pub docker: docker::ContainerManager,
     pub bus: broadcast::Sender<Value>,
-    config: Arc<Config>,
+    auto_provision: bool,
+    event_retention: Option<Duration>,
+    /// Durée maximale d'un flux `/ws` : celle d'un jeton de session.
+    stream_ttl: Duration,
 }
 
 impl ShinraState {
-    pub async fn new(config: Arc<Config>) -> anyhow::Result<Self> {
+    pub async fn new(config: &Config) -> anyhow::Result<Self> {
         let url = config
             .mongodb_url
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("AETHERIUM_MONGODB_URL n'est pas défini"))?;
-        let pool = store::connect(url).await?;
-        let data_dir = config
-            .shinra_data_dir
-            .clone()
-            .unwrap_or_else(dirs_shinra_data);
-        std::fs::create_dir_all(&data_dir).ok();
+        let db = store::connect(url).await?;
+        let shinra = &config.shinra;
         let (bus, _) = broadcast::channel(256);
         Ok(Self {
-            pool,
-            docker: docker::ContainerManager::new(std::env::var("SHINRA_RUNTIME").ok(), data_dir),
+            db,
+            docker: docker::ContainerManager::new(
+                shinra.runtime.clone(),
+                shinra.data_dir.clone(),
+                shinra.images.clone(),
+            ),
             bus,
-            config,
+            auto_provision: shinra.auto_provision,
+            event_retention: shinra.event_retention,
+            stream_ttl: Duration::from_secs(config.jwt_ttl_secs),
         })
+    }
+
+    /// Vrai si MongoDB répond.
+    pub async fn ping(&self) -> bool {
+        let ping = self.db.run_command(mongodb::bson::doc! { "ping": 1 });
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), ping).await,
+            Ok(Ok(_))
+        )
+    }
+
+    /// Compteurs au format texte de Prometheus.
+    pub async fn render_metrics(&self) -> anyhow::Result<String> {
+        let (honeypots, events, artifacts) = store::stats(&self.db).await?;
+        Ok(format!(
+            "# HELP shinra_honeypots_active Leurres actifs.\n\
+             # TYPE shinra_honeypots_active gauge\n\
+             shinra_honeypots_active {honeypots}\n\
+             # HELP shinra_events Événements conservés.\n\
+             # TYPE shinra_events gauge\n\
+             shinra_events {events}\n\
+             # HELP shinra_artifacts Artefacts conservés.\n\
+             # TYPE shinra_artifacts gauge\n\
+             shinra_artifacts {artifacts}\n"
+        ))
     }
 
     fn publish(&self, kind: &str, data: Value) {
@@ -53,37 +95,34 @@ impl ShinraState {
     }
 }
 
-fn dirs_shinra_data() -> std::path::PathBuf {
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .map(|h| {
-            std::path::PathBuf::from(h)
-                .join(".shinra")
-                .join("honeypot-data")
-        })
-        .unwrap_or_else(|_| std::path::PathBuf::from("honeypot-data"))
-}
-
-impl FromRequestParts<Arc<ShinraState>> for AuthUser {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &Arc<ShinraState>,
-    ) -> Result<Self, Self::Rejection> {
-        let token = bearer_token(&parts.headers)?;
-        if let Some(socle) = &state.config.socle_remote
-            && socle.token == token
-        {
-            return Ok(AuthUser {
-                username: "socle-service".to_string(),
-                name: "Socle service".to_string(),
-                roles: vec!["admin".to_string()],
-            });
-        }
-        let claims = verify_token(&state.config, &token)?;
-        Ok(AuthUser::from_claims(claims))
+/// Droits sur Shinra : toute requête qui n'est pas une lecture exige un rôle
+/// d'écriture, sauf les calculs de similarité, en POST mais sans effet.
+/// L'agent eBPF ne peut qu'envoyer ce qu'il observe et lire les leurres.
+pub fn authorize(
+    write_roles: &[String],
+    user: &AuthUser,
+    method: &Method,
+    path: &str,
+) -> Result<(), ApiError> {
+    const COMPUTATIONS: [&str; 3] = ["/rag/query", "/rag/correlate", "/rag/analyze"];
+    if user.roles.iter().any(|role| role == AGENT_ROLE) {
+        let allowed = match *method {
+            Method::GET => path == "/honeypots",
+            Method::POST => ["/events", "/events/batch", "/artifacts"].contains(&path),
+            _ => false,
+        };
+        return if allowed {
+            Ok(())
+        } else {
+            Err(ApiError::forbidden(
+                "le jeton de l'agent ne permet que l'envoi d'événements et d'artefacts",
+            ))
+        };
     }
+    if is_safe_method(method) || (method == Method::POST && COMPUTATIONS.contains(&path)) {
+        return Ok(());
+    }
+    ensure_can_write(user, write_roles)
 }
 
 pub fn router() -> Router<Arc<ShinraState>> {
@@ -93,6 +132,7 @@ pub fn router() -> Router<Arc<ShinraState>> {
         .route("/honeypots", get(list_honeypots).post(create_honeypot))
         .route("/honeypots/{id}", get(get_honeypot).delete(delete_honeypot))
         .route("/events", get(list_events).post(create_event))
+        .route("/events/batch", post(create_events))
         .route("/events/ebpf", get(list_events))
         .route("/events/{id}", get(get_event))
         .route("/artifacts", get(list_artifacts).post(create_artifact))
@@ -108,9 +148,85 @@ pub fn router() -> Router<Arc<ShinraState>> {
         .route("/containers/{id}/stats", get(container_stats))
         .route("/containers/{id}/logs", get(container_logs))
         .route("/ws", get(ws_handler))
+        .fallback(|| async { ApiError::not_found("route Shinra inconnue") })
 }
 
-// ---------- Modèles ----------
+type Shared = State<Arc<ShinraState>>;
+type Reply = Result<axum::Json<Value>, ApiError>;
+
+fn reply(value: Value) -> Reply {
+    Ok(axum::Json(value))
+}
+
+// ---------- Contrôle des entrées ----------
+
+/// Texte court et imprimable ; `max` est en octets.
+fn check_text(field: &str, value: &str, max: usize) -> Result<(), ApiError> {
+    if value.trim().is_empty() {
+        return Err(ApiError::bad_request(format!("{field} est vide")));
+    }
+    if value.len() > max {
+        return Err(ApiError::bad_request(format!(
+            "{field} dépasse {max} octets"
+        )));
+    }
+    Ok(())
+}
+
+fn check_event(event: &store::NewEvent) -> Result<(), ApiError> {
+    if event.pid < 0 || event.uid < 0 {
+        return Err(ApiError::bad_request("pid et uid doivent être positifs"));
+    }
+    check_text("comm", &event.comm, 256)?;
+    check_text("syscall", &event.syscall, 64)?;
+    check_text("target", &event.target, 4096)
+}
+
+/// Adresse d'écoute d'un leurre conteneurisé.
+fn listen_address(endpoint: &str) -> Result<SocketAddr, ApiError> {
+    let normalized = match endpoint.strip_prefix("localhost:") {
+        Some(port) => format!("127.0.0.1:{port}"),
+        None => endpoint.to_string(),
+    };
+    normalized
+        .parse::<SocketAddr>()
+        .ok()
+        .filter(|address| address.port() != 0)
+        .ok_or_else(|| {
+            ApiError::bad_request("endpoint attendu : adresse IP et port, ex. 0.0.0.0:2222")
+        })
+}
+
+// ---------- État ----------
+
+/// Sonde publique : ni compteur, ni détail.
+async fn health(State(state): Shared) -> Response {
+    let (code, status) = if state.ping().await {
+        (StatusCode::OK, "operational")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "degraded")
+    };
+    let body = json!({
+        "status": status,
+        "service": "shinra-defense-engine",
+        "timestamp": Utc::now().to_rfc3339(),
+    });
+    (code, axum::Json(body)).into_response()
+}
+
+async fn stats(State(state): Shared) -> Reply {
+    let (honeypots, events, artifacts) = store::stats(&state.db).await?;
+    let last = store::recent_events(&state.db, None, None, 1).await?;
+    reply(json!({
+        "active_honeypots": honeypots,
+        "total_events": events,
+        "total_artifacts": artifacts,
+        "last_event_at": last.first().map(|event| event.timestamp),
+        "timestamp": Utc::now().to_rfc3339(),
+    }))
+}
+
+// ---------- Leurres ----------
 
 #[derive(Debug, Deserialize)]
 struct CreateHoneypot {
@@ -120,16 +236,194 @@ struct CreateHoneypot {
     container_id: Option<String>,
 }
 
+async fn list_honeypots(State(state): Shared) -> Reply {
+    reply(json!(store::list_active_honeypots(&state.db).await?))
+}
+
+async fn find_honeypot(state: &ShinraState, id: i64) -> Result<store::Honeypot, ApiError> {
+    store::get_honeypot(&state.db, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("honeypot introuvable"))
+}
+
+async fn get_honeypot(State(state): Shared, Path(id): Path<i64>) -> Reply {
+    reply(json!(find_honeypot(&state, id).await?))
+}
+
+async fn create_honeypot(
+    State(state): Shared,
+    Extension(user): Extension<AuthUser>,
+    Json(body): Json<CreateHoneypot>,
+) -> Reply {
+    let kind = body.kind.trim().to_ascii_lowercase();
+    let endpoint = body.endpoint.trim();
+    check_text("type", &kind, 32)?;
+    check_text("endpoint", endpoint, 255)?;
+    let known_kind = kind
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !known_kind {
+        return Err(ApiError::bad_request(
+            "type de leurre invalide : lettres, chiffres et tirets seulement",
+        ));
+    }
+    let external = body
+        .container_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    if let Some(id) = external {
+        check_text("container_id", id, 128)?;
+    }
+
+    let provision = external.is_none()
+        && state.auto_provision
+        && docker::ContainerManager::can_provision(&kind);
+    let (honeypot, message) = if provision {
+        let listen = listen_address(endpoint)?;
+        let honeypot = provision_honeypot(&state, &kind, endpoint, listen).await?;
+        let message = format!("leurre {kind} démarré sur {listen}");
+        (honeypot, message)
+    } else {
+        // Leurre géré ailleurs : Shinra l'enregistre pour lui rattacher les
+        // événements, sans jamais toucher à son conteneur.
+        let honeypot =
+            store::create_honeypot(&state.db, &kind, "active", endpoint, external).await?;
+        let message = format!("leurre {kind} déclaré, son conteneur n'est pas géré par Shinra");
+        (honeypot, message)
+    };
+    tracing::info!(
+        utilisateur = %user.username,
+        leurre = honeypot.id,
+        "{message}"
+    );
+    state.publish("honeypot_created", json!(honeypot));
+    let mut body = json!(honeypot);
+    body["provisioned"] = json!(provision);
+    body["message"] = json!(message);
+    reply(body)
+}
+
+/// Un leurre dont le conteneur ne démarre pas n'est jamais listé comme actif.
+async fn provision_honeypot(
+    state: &ShinraState,
+    kind: &str,
+    endpoint: &str,
+    listen: SocketAddr,
+) -> Result<store::Honeypot, ApiError> {
+    let mut honeypot =
+        store::create_honeypot(&state.db, kind, "provisioning", endpoint, None).await?;
+    match state.docker.create(kind, honeypot.id, listen).await {
+        Ok(container) => {
+            store::update_honeypot(&state.db, honeypot.id, "active", Some(&container)).await?;
+            honeypot.status = "active".to_string();
+            honeypot.container_id = Some(container);
+            Ok(honeypot)
+        }
+        Err(error) => {
+            tracing::warn!(leurre = honeypot.id, "conteneur non démarré : {error:#}");
+            store::update_honeypot(&state.db, honeypot.id, "failed", None).await?;
+            Err(ApiError::bad_gateway(format!(
+                "le conteneur du leurre n'a pas démarré : {error:#}"
+            )))
+        }
+    }
+}
+
+async fn delete_honeypot(
+    State(state): Shared,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<i64>,
+) -> Reply {
+    let honeypot = find_honeypot(&state, id).await?;
+    let removed = match &honeypot.container_id {
+        None => Ok(false),
+        Some(container) => state.docker.remove(container).await,
+    };
+    store::update_honeypot(&state.db, id, "inactive", None).await?;
+    let message = match (&honeypot.container_id, &removed) {
+        (_, Ok(true)) => "leurre et conteneur supprimés".to_string(),
+        (None, _) => "leurre supprimé".to_string(),
+        (Some(_), Ok(false)) => {
+            "leurre supprimé ; son conteneur, absent ou géré ailleurs, n'a pas été touché"
+                .to_string()
+        }
+        (Some(container), Err(error)) => {
+            tracing::warn!(leurre = id, "conteneur non supprimé : {error:#}");
+            format!("leurre supprimé, mais son conteneur {container} n'a pas pu l'être : {error:#}")
+        }
+    };
+    tracing::info!(utilisateur = %user.username, leurre = id, "{message}");
+    state.publish("honeypot_deleted", json!({ "id": id }));
+    reply(json!({
+        "id": id,
+        "container_removed": removed.unwrap_or(false),
+        "message": message,
+    }))
+}
+
+// ---------- Événements ----------
+
 #[derive(Debug, Deserialize)]
-struct CreateEvent {
-    pid: i64,
-    uid: i64,
-    comm: String,
-    syscall: String,
-    target: String,
-    syscall_type: i64,
+struct EventsQuery {
+    limit: Option<i64>,
+    event_type: Option<store::EventType>,
     honeypot_id: Option<i64>,
 }
+
+#[derive(Debug, Deserialize)]
+struct EventBatch {
+    events: Vec<store::NewEvent>,
+}
+
+async fn list_events(State(state): Shared, Query(q): Query<EventsQuery>) -> Reply {
+    let limit = q.limit.unwrap_or(100);
+    reply(json!(
+        store::recent_events(&state.db, q.event_type, q.honeypot_id, limit).await?
+    ))
+}
+
+async fn get_event(State(state): Shared, Path(id): Path<i64>) -> Reply {
+    let event = store::get_event(&state.db, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("événement introuvable"))?;
+    reply(json!(event))
+}
+
+async fn record_events(
+    state: &ShinraState,
+    events: Vec<store::NewEvent>,
+) -> Result<Vec<store::EbpfEvent>, ApiError> {
+    for event in &events {
+        check_event(event)?;
+    }
+    let stored = store::create_events(&state.db, events, state.event_retention).await?;
+    for event in &stored {
+        state.publish("ebpf_event", json!(event));
+    }
+    Ok(stored)
+}
+
+async fn create_event(State(state): Shared, Json(event): Json<store::NewEvent>) -> Reply {
+    let stored = record_events(&state, vec![event]).await?;
+    let mut body = json!(stored.first());
+    body["message"] = json!("événement enregistré avec succès");
+    reply(body)
+}
+
+async fn create_events(State(state): Shared, Json(batch): Json<EventBatch>) -> Reply {
+    if batch.events.len() > MAX_BATCH {
+        return Err(ApiError::bad_request(format!(
+            "{} événements dans la requête, {MAX_BATCH} au maximum",
+            batch.events.len()
+        )));
+    }
+    let stored = record_events(&state, batch.events).await?;
+    let ids: Vec<i64> = stored.iter().map(|event| event.id).collect();
+    reply(json!({ "accepted": ids.len(), "ids": ids }))
+}
+
+// ---------- Artefacts ----------
 
 #[derive(Debug, Deserialize)]
 struct CreateArtifact {
@@ -141,16 +435,106 @@ struct CreateArtifact {
 }
 
 #[derive(Debug, Deserialize)]
-struct EventsQuery {
-    limit: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
 struct ArtifactsQuery {
     artifact_type: Option<String>,
     #[serde(alias = "type")]
     kind: Option<String>,
+    limit: Option<i64>,
 }
+
+async fn list_artifacts(State(state): Shared, Query(q): Query<ArtifactsQuery>) -> Reply {
+    let kind = q.artifact_type.or(q.kind);
+    let limit = q.limit.unwrap_or(500);
+    reply(json!(
+        store::artifacts(&state.db, kind.as_deref(), limit).await?
+    ))
+}
+
+async fn get_artifact(State(state): Shared, Path(id): Path<i64>) -> Reply {
+    let artifact = store::get_artifact(&state.db, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("artefact introuvable"))?;
+    reply(json!(artifact))
+}
+
+async fn create_artifact(State(state): Shared, Json(body): Json<CreateArtifact>) -> Reply {
+    check_text("artifact_type", &body.artifact_type, 64)?;
+    check_text("value", &body.value, 16 * 1024)?;
+    let confidence = body.confidence.unwrap_or(0.8);
+    if !(0.0..=1.0).contains(&confidence) {
+        return Err(ApiError::bad_request("confidence va de 0 à 1"));
+    }
+    if store::get_event(&state.db, body.event_id).await?.is_none() {
+        return Err(ApiError::bad_request("event_id inexistant"));
+    }
+    let artifact = store::create_artifact(
+        &state.db,
+        body.event_id,
+        &body.artifact_type,
+        &body.value,
+        confidence,
+    )
+    .await?;
+    state.publish(
+        "artifact_extracted",
+        json!({
+            "id": artifact.id,
+            "type": artifact.artifact_type,
+            "confidence": artifact.confidence,
+        }),
+    );
+    let mut body = json!(artifact);
+    body["type"] = body["artifact_type"].clone();
+    body["message"] = json!("artefact extrait avec succès");
+    reply(body)
+}
+
+// ---------- Recherche d'indices ----------
+
+async fn rag_add(State(state): Shared, Json(req): Json<rag::AddArtifact>) -> Reply {
+    check_text("artifact_type", &req.artifact_type, 64)?;
+    check_text("value", &req.value, 16 * 1024)?;
+    let id = rag::add_artifact(&state.db, &req).await?;
+    reply(json!({ "id": id, "status": "added" }))
+}
+
+async fn rag_query(State(state): Shared, Json(req): Json<rag::QueryRequest>) -> Reply {
+    reply(json!({ "results": rag::query_similar(&state.db, &req).await? }))
+}
+
+async fn rag_correlate(State(state): Shared, Json(req): Json<rag::CorrelateRequest>) -> Reply {
+    let found =
+        rag::correlate_artifact(&state.db, &req.artifact_value, req.artifact_type.as_deref())
+            .await?;
+    reply(json!({ "correlations": found }))
+}
+
+async fn rag_analyze(Json(req): Json<rag::AnalyzeRequest>) -> axum::Json<Value> {
+    axum::Json(rag::analyze_artifact_pattern(
+        &req.artifact_value,
+        &req.artifact_type,
+    ))
+}
+
+async fn rag_stats(State(state): Shared) -> Reply {
+    reply(json!(rag::stats(&state.db).await?))
+}
+
+async fn rag_delete(State(state): Shared, Path(id): Path<String>) -> Reply {
+    if rag::delete_artifact(&state.db, &id).await? {
+        reply(json!({ "status": "deleted", "id": id }))
+    } else {
+        Err(ApiError::not_found("vecteur introuvable"))
+    }
+}
+
+async fn rag_clear(State(state): Shared, Extension(user): Extension<AuthUser>) -> Reply {
+    let deleted = rag::clear(&state.db).await?;
+    tracing::info!(utilisateur = %user.username, deleted, "index des indices vidé");
+    reply(json!({ "status": "cleared", "deleted": deleted }))
+}
+
+// ---------- Conteneurs ----------
 
 #[derive(Debug, Deserialize)]
 struct LogsQuery {
@@ -159,356 +543,248 @@ struct LogsQuery {
 
 #[derive(Debug, Deserialize)]
 struct CleanupQuery {
-    max_age_hours: Option<u64>,
+    max_age_hours: Option<u32>,
 }
 
-// ---------- Handlers ----------
-
-async fn health(State(state): State<Arc<ShinraState>>) -> Json<Value> {
-    let (honeypots, events, artifacts) = store::stats(&state.pool).await.unwrap_or((0, 0, 0));
-    Json(json!({
-        "status": "operational",
-        "service": "shinra-defense-engine",
-        "timestamp": Utc::now().to_rfc3339(),
-        "honeypots": honeypots,
-        "events": events,
-        "artifacts": artifacts,
-    }))
-}
-
-async fn stats(State(state): State<Arc<ShinraState>>) -> Result<Json<Value>, ApiError> {
-    let (honeypots, events, artifacts) = store::stats(&state.pool).await?;
-    Ok(Json(json!({
-        "active_honeypots": honeypots,
-        "total_events": events,
-        "total_artifacts": artifacts,
-        "timestamp": Utc::now().to_rfc3339(),
-    })))
-}
-
-async fn list_honeypots(State(state): State<Arc<ShinraState>>) -> Result<Json<Value>, ApiError> {
-    Ok(Json(json!(
-        store::list_active_honeypots(&state.pool).await?
-    )))
-}
-
-async fn get_honeypot(
-    State(state): State<Arc<ShinraState>>,
-    Path(id): Path<i64>,
-) -> Result<Json<Value>, ApiError> {
-    let hp = store::get_honeypot(&state.pool, id)
-        .await
-        .map_err(|_| ApiError::not_found("honeypot introuvable"))?;
-    Ok(Json(json!(hp)))
-}
-
-async fn create_honeypot(
-    State(state): State<Arc<ShinraState>>,
-    _user: AuthUser,
-    Json(body): Json<CreateHoneypot>,
-) -> Result<Json<Value>, ApiError> {
-    let mut container_id = body.container_id.clone();
-    let hp = store::create_honeypot(
-        &state.pool,
-        &body.kind,
-        &body.endpoint,
-        container_id.as_deref(),
+/// Le détail (adresse du démon, commande) reste dans les journaux.
+fn runtime_error(error: &anyhow::Error) -> ApiError {
+    tracing::warn!("moteur de conteneurs : {error:#}");
+    ApiError::service_unavailable(
+        "le moteur de conteneurs ne répond pas (détail dans les journaux de l'API)",
     )
-    .await?;
-
-    // Provisionnement best-effort pour les leurres conteneurisés.
-    let auto_provision = container_id.is_none()
-        && matches!(
-            body.kind.to_ascii_lowercase().as_str(),
-            "smb" | "ssh" | "http"
-        )
-        && std::env::var("SHINRA_AUTO_PROVISION").unwrap_or_else(|_| "1".into()) != "0";
-    if auto_provision
-        && let Some(port) = body
-            .endpoint
-            .rsplit(':')
-            .next()
-            .and_then(|p| p.parse::<u16>().ok())
-            .or(Some(445))
-    {
-        let name = format!("shinra-{}-{}", body.kind.to_ascii_lowercase(), hp.id);
-        match state.docker.create(&body.kind, &name, port, "bridge").await {
-            Ok(id) => {
-                if store::set_honeypot_container(&state.pool, hp.id, &id)
-                    .await
-                    .is_ok()
-                {
-                    container_id = Some(id);
-                }
-            }
-            Err(e) => tracing::warn!("provisionnement honeypot {} impossible : {e}", hp.id),
-        }
-    }
-
-    let hp = store::get_honeypot(&state.pool, hp.id).await?;
-    state.publish(
-        "honeypot_created",
-        serde_json::to_value(&hp).unwrap_or(Value::Null),
-    );
-    Ok(Json(json!({
-        "id": hp.id,
-        "type": hp.r#type,
-        "status": hp.status,
-        "endpoint": hp.endpoint,
-        "container_id": container_id.or(hp.container_id),
-        "created_at": hp.created_at,
-        "message": "honeypot créé avec succès",
-    })))
 }
 
-async fn delete_honeypot(
-    State(state): State<Arc<ShinraState>>,
-    _user: AuthUser,
-    Path(id): Path<i64>,
-) -> Result<Json<Value>, ApiError> {
-    let hp = store::get_honeypot(&state.pool, id)
+async fn find_container(state: &ShinraState, id: &str) -> Result<docker::Container, ApiError> {
+    state
+        .docker
+        .find(id)
         .await
-        .map_err(|_| ApiError::not_found("honeypot introuvable"))?;
-    store::set_honeypot_status(&state.pool, id, "inactive").await?;
-    if let Some(cid) = &hp.container_id {
-        let _ = state.docker.stop(cid).await;
-        let _ = state.docker.remove(cid, true).await;
-    }
-    state.publish("honeypot_deleted", json!({ "id": id }));
-    Ok(Json(
-        json!({ "message": "honeypot supprimé avec succès", "id": id }),
-    ))
+        .map_err(|error| runtime_error(&error))?
+        .ok_or_else(|| ApiError::not_found("aucun conteneur de Shinra ne porte cet identifiant"))
 }
 
-async fn list_events(
-    State(state): State<Arc<ShinraState>>,
-    Query(q): Query<EventsQuery>,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(json!(
-        store::recent_events(&state.pool, q.limit.unwrap_or(100)).await?
-    )))
-}
-
-async fn get_event(
-    State(state): State<Arc<ShinraState>>,
-    Path(id): Path<i64>,
-) -> Result<Json<Value>, ApiError> {
-    let ev = store::get_event(&state.pool, id)
+async fn list_containers(State(state): Shared) -> Reply {
+    let containers = state
+        .docker
+        .list()
         .await
-        .map_err(|_| ApiError::not_found("événement introuvable"))?;
-    Ok(Json(json!(ev)))
+        .map_err(|error| runtime_error(&error))?;
+    reply(json!(containers))
 }
 
-async fn create_event(
-    State(state): State<Arc<ShinraState>>,
-    _user: AuthUser,
-    Json(body): Json<CreateEvent>,
-) -> Result<Json<Value>, ApiError> {
-    let ev = store::create_event(
-        &state.pool,
-        body.pid,
-        body.uid,
-        &body.comm,
-        &body.syscall,
-        &body.target,
-        body.syscall_type,
-        body.honeypot_id,
-    )
-    .await?;
-    state.publish(
-        "ebpf_event",
-        json!({ "id": ev.id, "timestamp": ev.timestamp, "pid": ev.pid, "syscall": ev.syscall, "target": ev.target }),
-    );
-    Ok(Json(json!({
-        "id": ev.id,
-        "timestamp": ev.timestamp,
-        "pid": ev.pid,
-        "uid": ev.uid,
-        "comm": ev.comm,
-        "syscall": ev.syscall,
-        "target": ev.target,
-        "syscall_type": ev.syscall_type,
-        "honeypot_id": ev.honeypot_id,
-        "message": "événement enregistré avec succès",
-    })))
-}
-
-async fn list_artifacts(
-    State(state): State<Arc<ShinraState>>,
-    Query(q): Query<ArtifactsQuery>,
-) -> Result<Json<Value>, ApiError> {
-    let kind = q.artifact_type.or(q.kind);
-    Ok(Json(json!(
-        store::artifacts(&state.pool, kind.as_deref()).await?
-    )))
-}
-
-async fn get_artifact(
-    State(state): State<Arc<ShinraState>>,
-    Path(id): Path<i64>,
-) -> Result<Json<Value>, ApiError> {
-    let art = store::get_artifact(&state.pool, id)
+async fn container_stats(State(state): Shared, Path(id): Path<String>) -> Reply {
+    let container = find_container(&state, &id).await?;
+    let stats = state
+        .docker
+        .stats(&container)
         .await
-        .map_err(|_| ApiError::not_found("artefact introuvable"))?;
-    Ok(Json(json!(art)))
-}
-
-async fn create_artifact(
-    State(state): State<Arc<ShinraState>>,
-    _user: AuthUser,
-    Json(body): Json<CreateArtifact>,
-) -> Result<Json<Value>, ApiError> {
-    store::get_event(&state.pool, body.event_id)
-        .await
-        .map_err(|_| ApiError::bad_request("event_id inexistant"))?;
-    let art = store::create_artifact(
-        &state.pool,
-        body.event_id,
-        &body.artifact_type,
-        &body.value,
-        body.confidence.unwrap_or(0.8),
-    )
-    .await?;
-    state.publish(
-        "artifact_extracted",
-        json!({ "id": art.id, "type": art.artifact_type, "confidence": art.confidence }),
-    );
-    Ok(Json(json!({
-        "id": art.id,
-        "event_id": art.event_id,
-        "type": art.artifact_type,
-        "value": art.value,
-        "confidence": art.confidence,
-        "extracted_at": art.extracted_at,
-        "message": "artefact extrait avec succès",
-    })))
-}
-
-// ---------- RAG ----------
-
-async fn rag_add(
-    State(state): State<Arc<ShinraState>>,
-    Json(req): Json<rag::AddArtifact>,
-) -> Result<Json<Value>, ApiError> {
-    let id = rag::add_artifact(&state.pool, &req).await?;
-    Ok(Json(json!({ "id": id, "status": "added" })))
-}
-
-async fn rag_query(
-    State(state): State<Arc<ShinraState>>,
-    Json(req): Json<rag::QueryRequest>,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(
-        json!({ "results": rag::query_similar(&state.pool, &req).await? }),
-    ))
-}
-
-async fn rag_correlate(
-    State(state): State<Arc<ShinraState>>,
-    Json(req): Json<rag::CorrelateRequest>,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(
-        json!({ "correlations": rag::correlate_artifact(&state.pool, &req.artifact_value, req.artifact_type.as_deref()).await? }),
-    ))
-}
-
-async fn rag_analyze(Json(req): Json<rag::AnalyzeRequest>) -> Json<Value> {
-    Json(rag::analyze_artifact_pattern(
-        &req.artifact_value,
-        &req.artifact_type,
-    ))
-}
-
-async fn rag_stats(State(state): State<Arc<ShinraState>>) -> Result<Json<Value>, ApiError> {
-    Ok(Json(json!(rag::stats(&state.pool).await?)))
-}
-
-async fn rag_delete(
-    State(state): State<Arc<ShinraState>>,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
-    if rag::delete_artifact(&state.pool, &id).await? {
-        Ok(Json(json!({ "status": "deleted", "id": id })))
-    } else {
-        Err(ApiError::not_found("vecteur introuvable"))
-    }
-}
-
-async fn rag_clear(State(state): State<Arc<ShinraState>>) -> Result<Json<Value>, ApiError> {
-    let n = rag::clear(&state.pool).await?;
-    Ok(Json(json!({ "status": "cleared", "deleted": n })))
-}
-
-// ---------- Conteneurs ----------
-
-async fn list_containers(State(state): State<Arc<ShinraState>>) -> Result<Json<Value>, ApiError> {
-    Ok(Json(json!(state.docker.list_honeypots().await?)))
-}
-
-async fn container_stats(
-    State(state): State<Arc<ShinraState>>,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(state.docker.stats(&id).await?))
+        .map_err(|error| runtime_error(&error))?;
+    let mut body = json!(stats);
+    body["container_id"] = json!(container.id);
+    reply(body)
 }
 
 async fn container_logs(
-    State(state): State<Arc<ShinraState>>,
+    State(state): Shared,
     Path(id): Path<String>,
     Query(q): Query<LogsQuery>,
-) -> Result<Json<Value>, ApiError> {
-    let logs = state.docker.logs(&id, q.tail.unwrap_or(100)).await?;
-    Ok(Json(
-        json!({ "container_id": id, "logs": logs, "tail": q.tail.unwrap_or(100) }),
-    ))
+) -> Reply {
+    let container = find_container(&state, &id).await?;
+    let tail = q.tail.unwrap_or(100);
+    let logs = state
+        .docker
+        .logs(&container, tail)
+        .await
+        .map_err(|error| runtime_error(&error))?;
+    reply(json!({ "container_id": container.id, "logs": logs, "tail": tail }))
 }
 
+/// Supprime les conteneurs qui ne servent plus : arrêtés, ou sans leurre
+/// actif. Un leurre en service n'est jamais supprimé, quel que soit son âge.
 async fn containers_cleanup(
-    State(state): State<Arc<ShinraState>>,
+    State(state): Shared,
+    Extension(user): Extension<AuthUser>,
     Query(q): Query<CleanupQuery>,
-) -> Result<Json<Value>, ApiError> {
-    let removed = state
+) -> Reply {
+    let max_age = chrono::TimeDelta::hours(i64::from(q.max_age_hours.unwrap_or(24)));
+    let active: Vec<i64> = store::list_active_honeypots(&state.db)
+        .await?
+        .iter()
+        .map(|honeypot| honeypot.id)
+        .collect();
+    let containers = state
         .docker
-        .cleanup_old(q.max_age_hours.unwrap_or(24))
-        .await?;
-    Ok(Json(
-        json!({ "status": "cleanup_completed", "removed": removed }),
-    ))
+        .list()
+        .await
+        .map_err(|error| runtime_error(&error))?;
+    let now = Utc::now();
+    let (mut removed, mut kept) = (0_usize, 0_usize);
+    for container in containers {
+        if !is_leftover(&container, &active, max_age, now) {
+            kept += 1;
+            continue;
+        }
+        if let Err(error) = state.docker.remove(&container.id).await {
+            tracing::warn!(conteneur = %container.name, "suppression impossible : {error:#}");
+            kept += 1;
+            continue;
+        }
+        removed += 1;
+        if let Some(id) = container.honeypot_id.filter(|id| active.contains(id)) {
+            store::update_honeypot(&state.db, id, "inactive", None).await?;
+        }
+    }
+    tracing::info!(utilisateur = %user.username, removed, kept, "nettoyage des leurres");
+    reply(json!({ "status": "cleanup_completed", "removed": removed, "kept": kept }))
+}
+
+fn is_leftover(
+    container: &docker::Container,
+    active: &[i64],
+    max_age: chrono::TimeDelta,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    let old = container
+        .created_at
+        .is_some_and(|created| now - created > max_age);
+    let in_service = container.status == "running"
+        && container.honeypot_id.is_some_and(|id| active.contains(&id));
+    old && !in_service
 }
 
 // ---------- WebSocket ----------
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<ShinraState>>) -> Response {
+/// Flux des nouveautés, pour les clients qui savent envoyer l'en-tête
+/// `Authorization` (un navigateur ne le peut pas sur un WebSocket).
+async fn ws_handler(ws: WebSocketUpgrade, State(state): Shared) -> Response {
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 
 async fn handle_socket(mut socket: WebSocket, state: Arc<ShinraState>) {
-    let mut rx = state.bus.subscribe();
+    let mut events = state.bus.subscribe();
+    let deadline = tokio::time::sleep(state.stream_ttl);
+    tokio::pin!(deadline);
     loop {
-        tokio::select! {
-            msg = socket.recv() => {
-                match msg {
-                    Some(Ok(Message::Text(_))) | Some(Ok(Message::Ping(_))) => {
-                        if socket.send(Message::Text(json!({"status": "connected"}).to_string().into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) | None => break,
-                    Some(Err(_)) => break,
-                    _ => {}
+        let outgoing = tokio::select! {
+            () = &mut deadline => break,
+            message = socket.recv() => match message {
+                Some(Ok(Message::Text(_) | Message::Ping(_))) => json!({ "status": "connected" }),
+                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                Some(Ok(_)) => continue,
+            },
+            event = events.recv() => match event {
+                Ok(value) => value,
+                Err(broadcast::error::RecvError::Lagged(missed)) => {
+                    json!({ "type": "lagged", "data": { "missed": missed } })
                 }
-            }
-            ev = rx.recv() => {
-                match ev {
-                    Ok(v) => {
-                        if socket.send(Message::Text(v.to_string().into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+        };
+        let text = Message::Text(outgoing.to_string().into());
+        if socket.send(text).await.is_err() {
+            break;
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn user(role: &str) -> AuthUser {
+        AuthUser {
+            username: "x".into(),
+            name: "x".into(),
+            roles: vec![role.into()],
+        }
+    }
+
+    fn allowed(role: &str, method: Method, path: &str) -> bool {
+        authorize(&["operator".to_string()], &user(role), &method, path).is_ok()
+    }
+
+    #[test]
+    fn a_viewer_reads_and_computes_but_never_writes() {
+        for path in ["/honeypots", "/events", "/rag/stats", "/containers/x/logs"] {
+            assert!(allowed("viewer", Method::GET, path), "{path}");
+        }
+        for path in ["/rag/query", "/rag/correlate", "/rag/analyze"] {
+            assert!(allowed("viewer", Method::POST, path), "{path}");
+        }
+        for (method, path) in [
+            (Method::POST, "/honeypots"),
+            (Method::DELETE, "/honeypots/1"),
+            (Method::POST, "/events"),
+            (Method::POST, "/events/batch"),
+            (Method::POST, "/artifacts"),
+            (Method::POST, "/rag/artifacts"),
+            (Method::DELETE, "/rag/artifacts"),
+            (Method::DELETE, "/rag/artifacts/health"),
+            (Method::POST, "/containers/cleanup"),
+            (Method::DELETE, "/rag/query"),
+            // Une future route d'écriture est protégée d'office.
+            (Method::PUT, "/nouvelle-route"),
+        ] {
+            assert!(!allowed("viewer", method.clone(), path), "{method} {path}");
+            assert!(allowed("operator", method.clone(), path), "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn the_agent_only_sends_what_it_sees() {
+        for (method, path) in [
+            (Method::GET, "/honeypots"),
+            (Method::POST, "/events"),
+            (Method::POST, "/events/batch"),
+            (Method::POST, "/artifacts"),
+        ] {
+            assert!(allowed(AGENT_ROLE, method, path), "{path}");
+        }
+        for (method, path) in [
+            (Method::GET, "/events"),
+            (Method::GET, "/artifacts"),
+            (Method::GET, "/containers/x/logs"),
+            (Method::POST, "/honeypots"),
+            (Method::DELETE, "/honeypots/1"),
+            (Method::DELETE, "/rag/artifacts"),
+            (Method::POST, "/rag/query"),
+        ] {
+            assert!(!allowed(AGENT_ROLE, method, path), "{path}");
+        }
+    }
+
+    #[test]
+    fn listen_addresses_are_explicit() {
+        assert_eq!(
+            listen_address("0.0.0.0:2222").unwrap().to_string(),
+            "0.0.0.0:2222"
+        );
+        assert_eq!(
+            listen_address("localhost:2222").unwrap().to_string(),
+            "127.0.0.1:2222"
+        );
+        for refused in ["2222", "leurre.local:2222", "0.0.0.0", "0.0.0.0:0", "x"] {
+            assert!(listen_address(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn cleanup_spares_decoys_in_service() {
+        let now = Utc::now();
+        let container = |status: &str, honeypot: Option<i64>, age_hours: i64| docker::Container {
+            id: "x".into(),
+            name: "x".into(),
+            image: "x".into(),
+            status: status.into(),
+            created_at: Some(now - chrono::TimeDelta::hours(age_hours)),
+            honeypot_id: honeypot,
+        };
+        let leftover =
+            |c: &docker::Container| is_leftover(c, &[1], chrono::TimeDelta::hours(24), now);
+        assert!(!leftover(&container("running", Some(1), 500)));
+        assert!(leftover(&container("exited", Some(1), 25)));
+        assert!(leftover(&container("running", Some(2), 25)));
+        assert!(!leftover(&container("exited", Some(2), 23)));
     }
 }

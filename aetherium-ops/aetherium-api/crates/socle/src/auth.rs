@@ -3,10 +3,11 @@
 //! fournisseur. Les groupes du jeton OIDC sont mappés sur les équipes de
 //! `socle.yaml`, qui portent les rôles.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use jsonwebtoken::jwk::JwkSet;
+use jsonwebtoken::jwk::{Jwk, JwkSet};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde_json::Value;
 use socle_core::rbac::{self, Principal, PrincipalKind};
@@ -25,8 +26,14 @@ pub struct OidcConfig {
     pub subject_claim: String,
 }
 
+const KEYS_TTL: Duration = Duration::from_secs(600);
+/// Un jeton forgé porte une clé inconnue : il ne doit pas provoquer une
+/// requête au fournisseur à chaque appel.
+const REFRESH_PAUSE: Duration = Duration::from_secs(30);
+
 struct KeyCache {
     fetched: Option<Instant>,
+    attempted: Option<Instant>,
     keys: JwkSet,
 }
 
@@ -57,6 +64,7 @@ impl OidcVerifier {
                 .unwrap_or_default(),
             cache: RwLock::new(KeyCache {
                 fetched: None,
+                attempted: None,
                 keys: JwkSet { keys: Vec::new() },
             }),
         }
@@ -84,6 +92,36 @@ impl OidcVerifier {
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| Error::internal("jwks_uri absent du document de découverte OIDC"))
+    }
+
+    /// Clé de signature `kid`. Une clé déjà connue reste utilisable quand le
+    /// fournisseur ne répond pas.
+    async fn signing_key(&self, kid: &str) -> Result<Jwk> {
+        let unknown = || Error::Unauthenticated("clé de signature inconnue".into());
+        let known = {
+            let mut cache = self.cache.write().await;
+            let known = cache.keys.find(kid).cloned();
+            let recent = |at: Option<Instant>, max| at.is_some_and(|t| t.elapsed() < max);
+            if recent(cache.fetched, KEYS_TTL) && known.is_some() {
+                return known.ok_or_else(unknown);
+            }
+            if cache.fetched.is_some() && recent(cache.attempted, REFRESH_PAUSE) {
+                return known.ok_or_else(unknown);
+            }
+            cache.attempted = Some(Instant::now());
+            known
+        };
+        match self.refresh().await {
+            Ok(()) => self
+                .cache
+                .read()
+                .await
+                .keys
+                .find(kid)
+                .cloned()
+                .ok_or_else(unknown),
+            Err(e) => known.ok_or(e),
+        }
     }
 
     async fn refresh(&self) -> Result<()> {
@@ -118,21 +156,8 @@ impl OidcVerifier {
             .kid
             .clone()
             .ok_or_else(|| Error::Unauthenticated("jeton sans identifiant de clé".into()))?;
-        let stale = self
-            .cache
-            .read()
-            .await
-            .fetched
-            .is_none_or(|t| t.elapsed() > Duration::from_secs(600));
-        if stale || self.cache.read().await.keys.find(&kid).is_none() {
-            self.refresh().await?;
-        }
-        let cache = self.cache.read().await;
-        let jwk = cache
-            .keys
-            .find(&kid)
-            .ok_or_else(|| Error::Unauthenticated("clé de signature inconnue".into()))?;
-        let key = DecodingKey::from_jwk(jwk)
+        let jwk = self.signing_key(&kid).await?;
+        let key = DecodingKey::from_jwk(&jwk)
             .map_err(|_| Error::Unauthenticated("clé de signature inutilisable".into()))?;
         let mut validation = Validation::new(header.alg);
         validation.set_issuer(&[self.cfg.issuer.as_str()]);
@@ -178,9 +203,23 @@ pub struct Authenticator {
     /// acceptés et leurs `roles` servent de groupes IdP pour résoudre les
     /// équipes déclarées dans `socle.yaml`.
     gateway_secret: Option<String>,
-    /// Correspondance rôles JWT → équipes socle
-    /// (`AETHERIUM_SOCLE_ROLE_TEAMS`, JSON `{"admin": ["platform"]}`).
-    gateway_role_teams: std::collections::BTreeMap<String, Vec<String>>,
+    gateway_role_teams: RoleTeams,
+}
+
+/// Rôles des jetons de la passerelle → équipes de `socle.yaml`.
+pub type RoleTeams = BTreeMap<String, Vec<String>>;
+
+fn default_role_teams() -> RoleTeams {
+    [
+        ("admin", "platform"),
+        ("operator", "sre"),
+        ("approver", "sre"),
+        ("deployer", "secops"),
+        ("viewer", "audit"),
+    ]
+    .into_iter()
+    .map(|(role, team)| (role.to_string(), vec![team.to_string()]))
+    .collect()
 }
 
 impl Authenticator {
@@ -189,22 +228,16 @@ impl Authenticator {
             engine,
             oidc: oidc.map(OidcVerifier::new),
             gateway_secret: None,
-            gateway_role_teams: Default::default(),
+            gateway_role_teams: RoleTeams::new(),
         }
     }
 
+    /// Accepte aussi les jetons de console signés avec `secret`. `role_teams`
+    /// remplace la correspondance par défaut entre rôles et équipes.
     #[must_use]
-    pub fn with_gateway_jwt(mut self, secret: String) -> Self {
+    pub fn with_gateway_jwt(mut self, secret: String, role_teams: Option<RoleTeams>) -> Self {
         self.gateway_secret = Some(secret);
-        self.gateway_role_teams = std::env::var("AETHERIUM_SOCLE_ROLE_TEAMS")
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_else(|| {
-                serde_json::from_str(
-                    r#"{"admin":["platform"],"operator":["sre"],"approver":["sre"],"deployer":["secops"],"viewer":["audit"]}"#,
-                )
-                .unwrap_or_default()
-            });
+        self.gateway_role_teams = role_teams.unwrap_or_else(default_role_teams);
         self
     }
 

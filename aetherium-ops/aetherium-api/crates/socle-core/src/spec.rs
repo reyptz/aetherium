@@ -299,6 +299,18 @@ pub struct Policy {
     pub auto_rollback: bool,
     #[serde(default)]
     pub allow_emergency: bool,
+    /// Délai au-delà duquel une demande sans approbation expire (défaut : 7 jours).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_timeout: Option<HumanDuration>,
+}
+
+impl Policy {
+    pub const DEFAULT_APPROVAL_TIMEOUT: HumanDuration = HumanDuration::from_secs(7 * 86_400);
+
+    pub fn approval_timeout(&self) -> HumanDuration {
+        self.approval_timeout
+            .unwrap_or(Self::DEFAULT_APPROVAL_TIMEOUT)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1035,6 +1047,11 @@ impl Spec {
             }
         }
         for (name, p) in &self.policies {
+            if p.approval_timeout.is_some_and(HumanDuration::is_zero) {
+                v.err(format!(
+                    "politique {name} : approval_timeout doit être non nul"
+                ));
+            }
             if let Some(pattern) = &p.change_ticket_pattern
                 && regex::Regex::new(pattern).is_err()
             {
@@ -1199,9 +1216,11 @@ impl Spec {
             if b.every.is_zero() || b.rpo.is_zero() || b.rto.is_zero() {
                 v.err(format!("{ctx} : every, rpo et rto doivent être non nuls"));
             }
-            if b.every > b.rpo {
+            // À cadence égale, l'objectif serait dépassé à chaque cycle, le
+            // temps que la sauvegarde suivante se termine.
+            if b.every >= b.rpo {
                 v.err(format!(
-                    "{ctx} : la cadence ({}) est plus longue que le RPO ({}) : l'objectif ne peut pas être tenu",
+                    "{ctx} : la cadence ({}) doit être plus courte que le RPO ({}), sinon l'objectif est dépassé à chaque cycle",
                     b.every, b.rpo
                 ));
             }
@@ -1487,7 +1506,7 @@ backups:
     environment: prod
     source: { kind: files, target: rhel-prod, paths: [/etc, /var/www], repository: "s3:s3.eu-west-3.amazonaws.com/acme-backups/erp",
               copies: ["swift:backup-gra:/erp"] }
-    every: 15m
+    every: 10m
     rpo: 15m
     rto: 1h
     retention: { last: 4, daily: 7, weekly: 4, monthly: 12 }
@@ -1495,7 +1514,7 @@ backups:
   erp-k8s:
     environment: prod
     source: { kind: kubernetes, target: eks-prod, namespaces: [erp-prod] }
-    every: 1h
+    every: 45m
     rpo: 1h
     rto: 1h
     retention: { daily: 7 }
@@ -1540,7 +1559,7 @@ observability:
             .replace(
                 "runbooks:\n",
                 &format!(
-                    "  erp-mongo:\n    environment: prod\n    source: {{ kind: mongodb, target: rhel-prod, replica_set: rs-erp }}\n    every: 15m\n    rpo: 15m\n    rto: 1h\n    retention: {{ daily: 7 }}\n{drill}runbooks:\n"
+                    "  erp-mongo:\n    environment: prod\n    source: {{ kind: mongodb, target: rhel-prod, replica_set: rs-erp }}\n    every: 10m\n    rpo: 15m\n    rto: 1h\n    retention: {{ daily: 7 }}\n{drill}runbooks:\n"
                 ),
             )
     }
@@ -1611,7 +1630,7 @@ observability:
                 "webhook: \"env:SOCLE_SLACK_WEBHOOK\"",
                 "webhook: \"https://hooks.slack.com/x\"",
             )
-            .replace("every: 15m", "every: 30m");
+            .replace("every: 10m", "every: 15m");
         let Err(CoreError::InvalidSpec(errors)) = Spec::from_yaml(&bad) else {
             panic!("la spécification aurait dû être rejetée");
         };
@@ -1619,7 +1638,28 @@ observability:
         assert!(all.contains("politique inconnue"), "{all}");
         assert!(all.contains("cible inconnue"), "{all}");
         assert!(all.contains("référence de secret"), "{all}");
-        assert!(all.contains("RPO"), "{all}");
+        assert!(
+            all.contains("plus courte que le RPO"),
+            "cadence égale au RPO : {all}"
+        );
+    }
+
+    #[test]
+    fn approval_timeout_has_a_default_and_cannot_be_zero() {
+        let s = sample();
+        let policy = s.policy_for("prod").expect("politique");
+        assert_eq!(policy.approval_timeout().as_secs(), 7 * 86_400);
+        let with = |v: &str| {
+            Spec::from_yaml(&SAMPLE.replace(
+                "allow_emergency: true",
+                &format!("allow_emergency: true\n    approval_timeout: {v}"),
+            ))
+        };
+        let s = with("4h").expect("délai valide");
+        let policy = s.policy_for("prod").expect("politique");
+        assert_eq!(policy.approval_timeout().as_secs(), 4 * 3_600);
+        let err = with("0s").expect_err("délai nul");
+        assert!(err.to_string().contains("approval_timeout"), "{err}");
     }
 
     #[test]

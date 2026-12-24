@@ -77,7 +77,7 @@ def _encapsulate_exposed(pk):
     Used only to SIMULATE the compromise of one layer. The result is checked
     against decapsulate() so it cannot drift from the real code.
     """
-    pk_pq, pk_x = _split(pk)
+    pk_pq, pk_x = _split(pk, kem.PK_BYTES)
     eps = os.urandom(64)
     s_final = E(pk, eps)
     c_kyber, ss_pq = kem.enc(pk_pq)
@@ -130,7 +130,7 @@ def a01_public_only_key_recovery() -> Result:
     """
     kp = keygen()
     art, k_real = encapsulate(kp.pk)
-    ss_pq_guess = _stub_secret(_split(kp.pk)[0], art.C_kyber)
+    ss_pq_guess = _stub_secret(_split(kp.pk, kem.PK_BYTES)[0], art.C_kyber)
 
     th = transcript(kp.pk, art.C_kyber, art.C_x25519, art.S_final, art.epsilon)
     k_guess, _ = derive_keys(ss_pq_guess, art.C_x25519, kp.pk, th)
@@ -152,7 +152,7 @@ def a02_mlkem_layer_compromised() -> Result:
     assert decapsulate(kp.sk, kp.pk, art) == k_real
     th = transcript(kp.pk, art.C_kyber, art.C_x25519, art.S_final, art.epsilon)
     # Best public substitutes for the missing X25519 secret.
-    guesses = [art.C_x25519, _split(kp.pk)[1], b"\x00" * 32]
+    guesses = [art.C_x25519, _split(kp.pk, kem.PK_BYTES)[1], b"\x00" * 32]
     broke = any(derive_keys(ss_pq, g, kp.pk, th)[0] == k_real for g in guesses)
     return Result("mlkem-layer-compromised", broke,
                   f"attacker knows SS_mlkem; X25519 still protects K: match={broke}")
@@ -170,7 +170,7 @@ def a03_x25519_layer_compromised() -> Result:
     art, k_real, _, ss_x = _encapsulate_exposed(kp.pk)
     th = transcript(kp.pk, art.C_kyber, art.C_x25519, art.S_final, art.epsilon)
     guesses = [H256(art.C_kyber), art.C_kyber[:32], b"\x00" * 32,
-               _stub_secret(_split(kp.pk)[0], art.C_kyber)]
+               _stub_secret(_split(kp.pk, kem.PK_BYTES)[0], art.C_kyber)]
     broke = any(derive_keys(g, ss_x, kp.pk, th)[0] == k_real for g in guesses)
     return Result("x25519-layer-compromised", broke,
                   f"attacker knows SS_x25519; ML-KEM still protects K: match={broke}")

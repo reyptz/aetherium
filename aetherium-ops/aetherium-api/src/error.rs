@@ -1,5 +1,5 @@
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
@@ -9,6 +9,8 @@ pub struct ApiError {
     pub message: String,
     /// Code stable lisible par les clients (ex. `not_configured`).
     pub code: Option<&'static str>,
+    /// Délai conseillé avant un nouvel essai, en secondes.
+    pub retry_after: Option<u64>,
 }
 
 impl ApiError {
@@ -17,6 +19,7 @@ impl ApiError {
             status,
             message: message.into(),
             code: None,
+            retry_after: None,
         }
     }
 
@@ -26,6 +29,29 @@ impl ApiError {
         Self {
             code: Some("not_configured"),
             ..Self::new(StatusCode::SERVICE_UNAVAILABLE, message)
+        }
+    }
+
+    /// Trop de tentatives : réessayer dans `seconds` secondes.
+    pub fn too_many_requests(message: impl Into<String>, seconds: u64) -> Self {
+        Self {
+            code: Some("too_many_requests"),
+            retry_after: Some(seconds),
+            ..Self::new(StatusCode::TOO_MANY_REQUESTS, message)
+        }
+    }
+
+    /// Erreur interne : le détail va dans les journaux, le client ne reçoit
+    /// qu'une référence pour le retrouver.
+    pub fn internal(error: &anyhow::Error) -> Self {
+        let reference = &uuid::Uuid::new_v4().simple().to_string()[..12];
+        tracing::error!(référence = reference, "erreur interne : {error:#}");
+        Self {
+            code: Some("internal"),
+            ..Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("erreur interne (référence {reference})"),
+            )
         }
     }
 
@@ -70,10 +96,14 @@ impl IntoResponse for ApiError {
         };
         let mut response = (self.status, Json(body)).into_response();
         if self.status == StatusCode::UNAUTHORIZED {
-            response.headers_mut().insert(
-                axum::http::header::WWW_AUTHENTICATE,
-                axum::http::HeaderValue::from_static("Bearer"),
-            );
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        if let Some(seconds) = self.retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
         }
         response
     }
@@ -81,12 +111,25 @@ impl IntoResponse for ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(error: anyhow::Error) -> Self {
-        Self::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+        Self::internal(&error)
     }
 }
 
-impl From<serde_json::Error> for ApiError {
-    fn from(error: serde_json::Error) -> Self {
-        Self::bad_request(format!("JSON invalide : {error}"))
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn internal_details_stay_in_the_logs() {
+        let error: ApiError = anyhow::anyhow!("mongodb://admin:secret@db:27017 injoignable").into();
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("référence"), "{text}");
+        assert!(!text.contains("secret"), "{text}");
     }
 }

@@ -5,12 +5,12 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
+use axum::{Extension, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use socle_core::CoreError;
@@ -26,6 +26,7 @@ use crate::auth::Authenticator;
 use crate::console;
 use crate::engine::{Engine, IncidentPatch};
 use crate::error::Error;
+use crate::extract::{Json, Path, Query};
 use crate::model::OperationFilter;
 
 #[derive(Clone)]
@@ -42,6 +43,17 @@ pub struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
+}
+
+impl ApiError {
+    /// Requête illisible (corps, chemin ou paramètres).
+    pub(crate) fn refused(status: StatusCode, message: String) -> Self {
+        Self {
+            status,
+            code: "invalid_request",
+            message,
+        }
+    }
 }
 
 impl From<Error> for ApiError {
@@ -212,6 +224,14 @@ fn esc(label: &str) -> String {
 }
 
 async fn metrics(State(s): State<AppState>) -> ApiResult<Response> {
+    let body = render_metrics(&s.engine).await?;
+    Ok(([(header::CONTENT_TYPE, METRICS_CONTENT_TYPE)], body).into_response())
+}
+
+pub const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// Métriques du moteur au format texte de Prometheus.
+pub async fn render_metrics(engine: &Engine) -> crate::Result<String> {
     let system = Principal::system("metrics");
     let mut out = String::new();
     let _ = writeln!(
@@ -227,14 +247,14 @@ async fn metrics(State(s): State<AppState>) -> ApiResult<Response> {
         out,
         "# HELP socle_operations Opérations par statut.\n# TYPE socle_operations gauge"
     );
-    for (status, n) in s.engine.store().count_operations_by_status().await? {
+    for (status, n) in engine.store().count_operations_by_status().await? {
         let _ = writeln!(out, "socle_operations{{status=\"{}\"}} {n}", esc(&status));
     }
     let _ = writeln!(
         out,
         "# HELP socle_incidents_open Incidents actifs par gravité.\n# TYPE socle_incidents_open gauge"
     );
-    let incidents = s.engine.store().list_incidents(true, 500).await?;
+    let incidents = engine.store().list_incidents(true, 500).await?;
     for sev in ["sev1", "sev2", "sev3", "sev4"] {
         let n = incidents
             .iter()
@@ -248,7 +268,7 @@ async fn metrics(State(s): State<AppState>) -> ApiResult<Response> {
          # HELP socle_backup_last_success_age_seconds Âge de la dernière sauvegarde réussie.\n# TYPE socle_backup_last_success_age_seconds gauge\n\
          # HELP socle_backup_drill_within_rto 1 si le dernier exercice a tenu le RTO.\n# TYPE socle_backup_drill_within_rto gauge"
     );
-    for b in s.engine.backup_statuses(&system).await? {
+    for b in engine.backup_statuses(&system).await? {
         let labels = format!(
             "policy=\"{}\",environment=\"{}\"",
             esc(&b.policy),
@@ -273,14 +293,23 @@ async fn metrics(State(s): State<AppState>) -> ApiResult<Response> {
             );
         }
     }
-    Ok((
-        [(
-            header::CONTENT_TYPE,
-            "text/plain; version=0.0.4; charset=utf-8",
-        )],
+    let (pending, abandoned) = engine.store().count_notifications().await?;
+    let _ = writeln!(
         out,
-    )
-        .into_response())
+        "# HELP socle_notifications Notifications non envoyées.\n# TYPE socle_notifications gauge\n\
+         socle_notifications{{state=\"pending\"}} {pending}\n\
+         socle_notifications{{state=\"abandoned\"}} {abandoned}"
+    );
+    // Ne peut que croître : une remise à zéro trahit une base restaurée ou un
+    // journal tronqué, ce que la seule vérification de la chaîne ne voit pas.
+    let head = engine.store().audit_latest(1).await?;
+    let _ = writeln!(
+        out,
+        "# HELP socle_audit_events_total Dernier numéro du journal d'audit.\n# TYPE socle_audit_events_total counter\n\
+         socle_audit_events_total {}",
+        head.first().map_or(0, |e| e.seq)
+    );
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------

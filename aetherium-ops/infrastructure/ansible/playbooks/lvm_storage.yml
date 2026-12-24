@@ -41,6 +41,8 @@
         vg: "{{ vg_name }}"
         lv: "{{ lv_name }}"
         size: "50%VG"
+        # Déjà étendu plus bas lors d'une exécution précédente : ne pas réduire.
+        shrink: false
         state: present
 
     # 30%VG (et non 100%FREE) : idempotent, et laisse de l'espace libre dans le VG

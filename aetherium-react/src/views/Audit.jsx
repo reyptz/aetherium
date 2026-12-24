@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { API_BASE, api, asArray, fmtDate, statusTone } from '../api'
+import { api, apiText, asArray, downloadText, fmtDate, statusTone } from '../api'
 import Icon from '../components/Icon'
 import { EmptyState, ErrorBanner, SearchInput, Spinner, StatusBadge, Surface } from '../components/ui'
 
@@ -79,27 +79,8 @@ export default function Audit({ token }) {
     setExporting(true)
     setError('')
     try {
-      const response = await fetch(`${API_BASE}/v1/socle/audit/export`, {
-        headers: { Authorization: `Bearer ${token}` },
-      })
-      if (!response.ok) {
-        let detail = response.statusText || `HTTP ${response.status}`
-        try {
-          const payload = await response.json()
-          detail = payload?.error?.message || payload?.message || detail
-        } catch {
-          // réponse non JSON
-        }
-        throw new Error(detail)
-      }
-      const text = await response.text()
-      const blob = new Blob([text], { type: 'application/x-ndjson' })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `aetherium-audit-${new Date().toISOString().slice(0, 10)}.jsonl`
-      a.click()
-      URL.revokeObjectURL(url)
+      const text = await apiText('/v1/socle/audit/export', { token })
+      downloadText(`aetherium-audit-${new Date().toISOString().slice(0, 10)}.jsonl`, text, 'application/x-ndjson')
     } catch (err) {
       setError(err.message)
     } finally {

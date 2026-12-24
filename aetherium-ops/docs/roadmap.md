@@ -71,5 +71,6 @@ Ce document formalise l'application des capacités Cloud, DevOps et RHEL requise
 - [x] Zones d'accueil Terraform Azure, GCP, OVHcloud, Scaleway, déclarées dans `socle.yaml` et validées en CI.
 - [x] Exercice de restauration DocumentDB automatisé (restauration PITR mesurée) et contrôle continu du RPO.
 - [x] Image Shinra testée, signée et déployée par socle (`shinra-engine`), scripts ad hoc retirés.
-- [ ] Checkov bloquant sur les nouvelles zones d'accueil ; agent eBPF Shinra en unité systemd.
+- [x] Agent eBPF Shinra relié à l'API, en unité systemd.
+- [ ] Checkov bloquant sur les nouvelles zones d'accueil.
 

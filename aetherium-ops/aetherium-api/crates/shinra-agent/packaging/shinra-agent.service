@@ -1,0 +1,41 @@
+[Unit]
+Description=Shinra — agent eBPF de surveillance des leurres
+Documentation=https://github.com/reyptz/aetherium/tree/main/aetherium-ops/aetherium-api/crates/shinra-agent
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/shinra-agent
+EnvironmentFile=/etc/shinra-agent/agent.env
+# Jeton remis par systemd, lisible par ce service seulement.
+LoadCredential=token:/etc/shinra-agent/token
+Environment=SHINRA_AGENT_TOKEN_FILE=/run/credentials/shinra-agent.service/token
+Restart=on-failure
+RestartSec=5
+
+# Charger et accrocher un programme eBPF, rien d'autre : ni lecture des
+# fichiers d'autrui, ni signal (la neutralisation se fait dans le noyau).
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON
+NoNewPrivileges=yes
+LimitMEMLOCK=infinity
+MemoryMax=128M
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service bpf perf_event_open
+
+[Install]
+WantedBy=multi-user.target

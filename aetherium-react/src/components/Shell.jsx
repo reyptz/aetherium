@@ -1,3 +1,5 @@
+import { useSyncExternalStore } from 'react'
+import { isReachable, subscribeReachable } from '../api'
 import Icon from './Icon'
 
 const NAV_ITEMS = [
@@ -21,6 +23,7 @@ export default function Shell({
   onRefresh,
   children,
 }) {
+  const online = useSyncExternalStore(subscribeReachable, isReachable)
   const displayName = user?.name || user?.username || 'opérateur'
   const initials =
     displayName
@@ -59,11 +62,14 @@ export default function Shell({
             <span className="h-4 w-px bg-hairline max-sm:hidden" aria-hidden="true" />
 
             <span
-              className="inline-flex items-center gap-1.5 rounded-full border border-good/25 bg-good-soft px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-good-ink"
-              title="Connecté à aetherium-api"
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${
+                online ? 'border-good/25 bg-good-soft text-good-ink' : 'border-bad/25 bg-bad-soft text-bad-ink'
+              }`}
+              title={online ? 'Le dernier appel à aetherium-api a abouti' : 'aetherium-api ne répond pas'}
+              role="status"
             >
-              <span className="size-1.5 animate-pulse-ring rounded-full bg-good" aria-hidden="true" />
-              Live
+              <span className={`size-1.5 rounded-full ${online ? 'bg-good' : 'bg-bad'}`} aria-hidden="true" />
+              {online ? 'En ligne' : 'API injoignable'}
             </span>
           </div>
 

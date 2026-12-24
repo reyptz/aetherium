@@ -57,33 +57,28 @@ function PlatformTab({ token }) {
       <ErrorBanner error={error} onRetry={load} />
       {loading && !health ? <Spinner label="Chargement de l’état passerelle…" /> : null}
 
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid gap-4 sm:grid-cols-3">
         <div className="card p-5">
           <div className="text-[11px] font-medium uppercase tracking-wider text-ink-3">Passerelle API</div>
-          <div className="mt-2"><StatusBadge status={health?.status === 'ok' ? 'ok' : 'warning'} label={health?.status || '—'} /></div>
+          <div className="mt-2"><StatusBadge status={health?.status === 'ok' ? 'ok' : 'warning'} label={health?.status === 'ok' ? 'Opérationnelle' : health?.status === 'degraded' ? 'Dégradée' : 'Inconnue'} /></div>
           <div className="mono mt-1.5 text-[12px] text-ink-2">v{health?.version || '—'}</div>
         </div>
         <div className="card p-5">
-          <div className="text-[11px] font-medium uppercase tracking-wider text-ink-3">Upstreams actifs</div>
+          <div className="text-[11px] font-medium uppercase tracking-wider text-ink-3">Dépendances actives</div>
           <div className="mt-1.5 text-[26px] font-semibold tnum text-ink">
             {Object.values(upstreams).filter(Boolean).length}/{Object.keys(upstreams).length || 0}
           </div>
-          <div className="mt-1 text-[12px] text-ink-2">configurés sur aetherium-api</div>
+          <div className="mt-1 text-[12px] text-ink-2">sur celles que connaît aetherium-api</div>
         </div>
         <div className="card p-5">
           <div className="text-[11px] font-medium uppercase tracking-wider text-ink-3">Base de données</div>
           <div className="mt-2">
             <StatusBadge
               status={upstreams.mongodb ? 'ok' : 'error'}
-              label={upstreams.mongodb ? 'MongoDB configuré' : 'MongoDB non configuré'}
+              label={upstreams.mongodb ? 'MongoDB joignable' : 'MongoDB injoignable'}
             />
           </div>
           <div className="mt-1.5 text-[12px] text-ink-2">socle et Shinra</div>
-        </div>
-        <div className="card p-5">
-          <div className="text-[11px] font-medium uppercase tracking-wider text-ink-3">Plateforme</div>
-          <div className="mt-1.5 text-[13px] text-ink-2">{services?.platform?.gitops || 'Socle GitOps'}</div>
-          <div className="mt-1 text-[12px] text-ink-3">{services?.platform?.security || 'Socle + Shinra'}</div>
         </div>
       </div>
 

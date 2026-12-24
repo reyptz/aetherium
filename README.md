@@ -73,7 +73,9 @@ dans la même transaction.
 > Cette configuration est faite pour un poste de développement : port lié à
 > `127.0.0.1`, `AETHERIUM_DEV_INSECURE=true`, compte par défaut connu, et
 > socket Docker monté dans le conteneur pour les honeypots Shinra. Ne l'exposez
-> pas tel quel sur un réseau.
+> pas tel quel sur un réseau : retirez d'abord `AETHERIUM_DEV_INSECURE` et
+> définissez `AETHERIUM_JWT_SECRET` et vos propres comptes
+> ([démarrage strict](aetherium-ops/aetherium-api/README.md#démarrage-strict)).
 
 ### 2. Ouvrir la console (Node.js ≥ 20.19)
 

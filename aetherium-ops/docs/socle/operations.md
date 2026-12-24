@@ -50,9 +50,9 @@ serveur, car le demandeur ne peut pas s'approuver lui-même.
 |---|---|
 | `SOCLE_DATABASE_URL` | `mongodb://…` ou `mongodb+srv://…` (replica set requis) |
 | `SOCLE_SPEC`, `SOCLE_REPO_ROOT` | spécification et dépôt de travail |
-| `SOCLE_BIND`, `SOCLE_WORKERS`, `SOCLE_PUBLIC_URL` | écoute, parallélisme, liens des notifications |
+| `SOCLE_BIND`, `SOCLE_WORKERS`, `SOCLE_PUBLIC_URL` | écoute (`127.0.0.1:8080` par défaut, `0.0.0.0:8080` pour l'exposer), parallélisme, liens des notifications |
 | `SOCLE_OIDC_ISSUER`, `SOCLE_OIDC_AUDIENCE`, `SOCLE_OIDC_GROUPS_CLAIM`, `SOCLE_OIDC_SUBJECT_CLAIM` | authentification SSO |
-| `SOCLE_ALLOWED_PROGRAMS` | liste blanche des outils exécutables |
+| `SOCLE_ALLOWED_PROGRAMS` | liste blanche des outils exécutables (serveur et mode `--local`) |
 | `SOCLE_ENV_PASSTHROUGH` | préfixes de variables supplémentaires transmis aux outils |
 | `SOCLE_LOG`, `SOCLE_LOG_FORMAT=json` | niveau et format des journaux |
 | `SOCLE_NO_SCHEDULER` | désactive l'ordonnanceur sur un réplica |
@@ -81,6 +81,24 @@ socle rollback erp-app -e prod --reason "régression facturation"   # pré-appro
 socle scale erp-app -e prod --min 4 --max 12 --ticket CHG-1240     # bornes HPA, dans les limites déclarées
 socle env                                                          # versions en place, dérives GitOps
 ```
+
+**Interrompre une opération** (demandeur ou administrateur) :
+
+```bash
+socle cancel <id-operation> --reason "mauvaise version"
+```
+
+Une opération en attente est annulée. Une opération en cours est interrompue :
+l'étape en cours est arrêtée (30 s pour se terminer proprement, 5 min pour
+Terraform), puis le retour arrière prévu par le plan est exécuté. Sans retour
+arrière prévu (sauvegarde, correctifs, runbook, Terraform), l'opération finit en
+échec avec la mention « aucun retour arrière » : vérifiez l'état réel. Une
+écriture GitOps en cours va toujours à son terme. En mode `--local`, `Ctrl-C`
+interrompt de la même façon ; un second `Ctrl-C` arrête tout sans retour arrière.
+
+**Demandes oubliées** : une demande sans approbation expire après
+`approval_timeout` (politique de l'environnement, 7 jours par défaut) et doit
+être soumise à nouveau.
 
 **Procédure d'urgence** (`--emergency`, motif obligatoire) : elle contourne
 les portes de processus (fenêtre, gel, ticket, incident) si la politique
@@ -132,7 +150,7 @@ socle backup drill docdb-erp -e prod                 # restauration PITR Documen
 
 **DocumentDB (`docdb-erp`)** : la base MongoDB de l'ERP tourne sur Amazon
 DocumentDB (API compatible MongoDB). Son RPO repose sur le PITR natif. socle
-le **vérifie** toutes les 15 minutes : l'action `check` de
+le **vérifie** toutes les 10 minutes : l'action `check` de
 `playbooks/docdb_pitr.yml` échoue si le dernier point restaurable a plus de
 15 minutes, ce qui déclenche l'alerte et l'incident RPO. Chaque semaine,
 l'exercice restaure le cluster au dernier instant restaurable dans un cluster
@@ -151,7 +169,8 @@ la production : un cluster jetable qui lit le même stockage PBM ; socle refuse
 une spécification où l'exercice viserait la source.
 
 L'ordonnanceur lance les sauvegardes à la cadence déclarée (`every`) et les
-exercices (`drill.every`). Il ouvre un incident Sev2 si le RPO est dépassé en
+exercices (`drill.every`). `every` doit être plus courte que `rpo`, sinon la
+spécification est refusée : l'âge d'une sauvegarde se compte depuis son début. Il ouvre un incident Sev2 si le RPO est dépassé en
 production, et le résout dès que le RPO est de nouveau tenu.
 
 Prérequis sur les hôtes (provisionnés hors socle, jamais transmis par lui) :
@@ -180,6 +199,13 @@ dédupliqués et les résolvent automatiquement : voir
 sur un environnement bloque les déploiements selon la politique (porte
 « incidents »).
 
+**Notifications** : elles sont enregistrées en base avant l'envoi. Un canal en
+panne est réessayé après 30 s, puis de plus en plus rarement (une heure au plus),
+pendant 24 h. Les métriques `socle_notifications{state="pending"}` et
+`{state="abandoned"}` comptent les messages en attente et abandonnés. Un message
+peut arriver deux fois après une coupure : le champ `id` des webhooks permet
+d'écarter le doublon.
+
 ## 6. Maintenance et correctifs
 
 ```bash
@@ -206,12 +232,15 @@ socle token list                         # revue des jetons (expiration, dernier
 | « verrou occupé » | une autre opération modifie la même ressource | nouvel essai automatique toutes les 15 s |
 | « spécification modifiée depuis la planification » | `socle.yaml` a changé (rechargement) | soumettre à nouveau l'opération |
 | Opération en échec « perte du worker » | réplica arrêté pendant l'exécution | vérifier l'état réel puis relancer ; rien n'est rejoué automatiquement |
-| « programme non autorisé » | outil hors liste blanche | ajuster `SOCLE_ALLOWED_PROGRAMS` |
+| « programme non autorisé » | outil hors liste blanche | ajuster `SOCLE_ALLOWED_PROGRAMS` (`AETHERIUM_SOCLE_PROGRAMS` dans aetherium-api) |
+| « commit(s) local(aux) » à une étape GitOps | le dépôt de travail contient des commits non poussés | les pousser ou les retirer : socle ne publie jamais le travail d'autrui |
+| « n'a rien vérifié » à une étape PromQL | la requête ne renvoie aucune donnée | corriger la requête ou la collecte ; ajouter `or vector(0)` si l'absence de série vaut zéro |
+| Sonde HTTP en échec sur un 302 | les redirections ne sont pas suivies | sonder l'adresse finale |
+| Notifications absentes | canal en panne ou secret introuvable | alerte `NotificationsSocleBloquees`, journal du serveur |
 | Dérive GitOps signalée | overlay modifié hors socle | redéployer la release voulue avec socle (ou revenir sur le commit manuel) |
 
 ## 9. Suites prévues
 
 - Rendre bloquants les scans Checkov des zones d'accueil Azure, GCP, OVHcloud
   et Scaleway (aujourd'hui en rapport non bloquant) après traitement des écarts.
-- Empaqueter l'agent eBPF Shinra (unité systemd sur hôtes dédiés).
 - Contrôle applicatif (requête MongoDB) dans l'exercice DocumentDB, en plus de la connectivité.

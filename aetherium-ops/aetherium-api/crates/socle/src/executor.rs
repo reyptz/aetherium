@@ -4,24 +4,27 @@
 //! attente Argo CD, sondes HTTP, contrôles Prometheus, garde de plan
 //! Terraform, silences Alertmanager.
 
+mod process;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use socle_core::operation::{EnvValue, ExecStep, FileEdit, Step, StepAction};
+use socle_core::operation::{EnvValue, ExecStep, FileEdit, Interruption, Step, StepAction};
 use socle_core::{kustomize, names, now_micros};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::watch;
 
 use crate::model::LogLine;
 use crate::secrets::SecretResolver;
 use crate::store::Store;
+use process::{End, ProcessGroup};
 
 pub type StepData = BTreeMap<String, Value>;
 
@@ -102,6 +105,9 @@ const DEFAULT_ENV_NAMES: &[&str] = &[
 const MAX_LOG_LINE: usize = 4_000;
 const MAX_CAPTURE: usize = 64 * 1024 * 1024;
 
+const GIT_EMAIL: &str = "socle@socle.invalid";
+const GIT_EMAIL_CONFIG: &str = "user.email=socle@socle.invalid";
+
 // ---------------------------------------------------------------------------
 // Journal d'opération
 // ---------------------------------------------------------------------------
@@ -111,10 +117,18 @@ const MAX_CAPTURE: usize = 64 * 1024 * 1024;
 pub struct OpLogger {
     store: Store,
     operation_id: String,
-    seq: AtomicI64,
-    buffer: tokio::sync::Mutex<Vec<LogLine>>,
+    pending: tokio::sync::Mutex<Pending>,
     secrets: StdMutex<Vec<String>>,
 }
+
+struct Pending {
+    seq: i64,
+    lines: Vec<LogLine>,
+}
+
+const LOG_BATCH: usize = 25;
+/// Lignes gardées en mémoire quand la base ne répond plus.
+const LOG_BACKLOG: usize = 5_000;
 
 impl OpLogger {
     pub async fn new(store: Store, operation_id: &str) -> crate::Result<Self> {
@@ -122,8 +136,10 @@ impl OpLogger {
         Ok(Self {
             store,
             operation_id: operation_id.to_string(),
-            seq: AtomicI64::new(last),
-            buffer: tokio::sync::Mutex::new(Vec::new()),
+            pending: tokio::sync::Mutex::new(Pending {
+                seq: last,
+                lines: Vec::new(),
+            }),
             secrets: StdMutex::new(Vec::new()),
         })
     }
@@ -156,38 +172,41 @@ impl OpLogger {
             message.truncate(cut);
             message.push_str(" […]");
         }
+        tracing::debug!(operation = %self.operation_id, level, step, message = %message);
+        // Numérotation et écriture sous le même verrou : un lecteur qui
+        // demande « après n » ne doit jamais voir n+1 arriver après n+2.
+        let mut pending = self.pending.lock().await;
+        pending.seq += 1;
         let line = LogLine {
-            seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
+            seq: pending.seq,
             ts: now_micros(),
             level: level.to_string(),
             step: step.to_string(),
             message,
         };
-        tracing::debug!(operation = %self.operation_id, level, step, message = %line.message);
-        let batch = {
-            let mut buf = self.buffer.lock().await;
-            buf.push(line);
-            if buf.len() >= 25 {
-                std::mem::take(&mut *buf)
-            } else {
-                Vec::new()
-            }
-        };
-        self.write(batch).await;
+        pending.lines.push(line);
+        if pending.lines.len() % LOG_BATCH == 0 {
+            self.write(&mut pending).await;
+        }
     }
 
     pub async fn flush(&self) {
-        let batch = std::mem::take(&mut *self.buffer.lock().await);
-        self.write(batch).await;
+        let mut pending = self.pending.lock().await;
+        self.write(&mut pending).await;
     }
 
-    async fn write(&self, mut batch: Vec<LogLine>) {
-        if batch.is_empty() {
-            return;
-        }
-        batch.sort_by_key(|l| l.seq);
-        if let Err(e) = self.store.append_logs(&self.operation_id, &batch).await {
-            tracing::warn!(operation = %self.operation_id, "écriture du journal impossible : {e}");
+    async fn write(&self, pending: &mut Pending) {
+        match self
+            .store
+            .append_logs(&self.operation_id, &pending.lines)
+            .await
+        {
+            Ok(()) => pending.lines.clear(),
+            Err(e) => {
+                tracing::warn!(operation = %self.operation_id, "écriture du journal impossible : {e}");
+                let excess = pending.lines.len().saturating_sub(LOG_BACKLOG);
+                pending.lines.drain(..excess);
+            }
         }
     }
 }
@@ -196,10 +215,71 @@ impl OpLogger {
 // Contrat d'exécution
 // ---------------------------------------------------------------------------
 
+/// Raison d'arrêter une opération en cours d'exécution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopReason {
+    /// Demande d'un utilisateur : le retour arrière est joué.
+    Interrupted(Interruption),
+    /// Une autre instance a pu reprendre l'opération : plus rien ne doit être
+    /// modifié d'ici.
+    LeaseLost,
+}
+
+/// Demande d'arrêt, observée par les étapes en cours.
+#[derive(Clone)]
+pub struct StopSignal {
+    requested: watch::Receiver<Option<StopReason>>,
+    lease_only: bool,
+}
+
+impl StopSignal {
+    pub fn channel() -> (watch::Sender<Option<StopReason>>, Self) {
+        let (tx, requested) = watch::channel(None);
+        let signal = Self {
+            requested,
+            lease_only: false,
+        };
+        (tx, signal)
+    }
+
+    /// Variante pour le retour arrière, que seule la perte du bail arrête.
+    #[must_use]
+    pub fn lease_only(&self) -> Self {
+        Self {
+            requested: self.requested.clone(),
+            lease_only: true,
+        }
+    }
+
+    pub fn reason(&self) -> Option<StopReason> {
+        self.requested
+            .borrow()
+            .clone()
+            .filter(|r| !self.lease_only || *r == StopReason::LeaseLost)
+    }
+
+    /// Se termine dès qu'un arrêt est demandé (jamais sinon).
+    pub async fn stopped(&self) -> StopReason {
+        let mut requested = self.requested.clone();
+        loop {
+            requested.mark_unchanged();
+            if let Some(reason) = self.reason() {
+                return reason;
+            }
+            if requested.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
 pub struct StepContext<'a> {
     pub operation_id: &'a str,
     pub label: &'a str,
     pub logger: &'a OpLogger,
+    /// Résultats des étapes précédentes.
+    pub data: &'a StepData,
+    pub stop: &'a StopSignal,
 }
 
 #[async_trait]
@@ -216,6 +296,9 @@ pub struct ProcessRunner {
     allowed_programs: BTreeSet<String>,
     env_prefixes: Vec<String>,
     http: reqwest::Client,
+    /// Sondes : une redirection (vers une page de connexion, par exemple)
+    /// n'est pas la réponse attendue du service.
+    probe: reqwest::Client,
     secrets: SecretResolver,
     git_lock: tokio::sync::Mutex<()>,
     poll_interval: Duration,
@@ -236,9 +319,14 @@ impl ProcessRunner {
             .map(|s| (*s).to_string())
             .collect();
         env_prefixes.extend(extra_env_prefixes);
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("socle/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(30))
+        let client = || {
+            reqwest::Client::builder()
+                .user_agent(concat!("socle/", env!("CARGO_PKG_VERSION")))
+                .timeout(Duration::from_secs(30))
+        };
+        let http = client().build().unwrap_or_default();
+        let probe = client()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
         Self {
@@ -246,6 +334,7 @@ impl ProcessRunner {
             allowed_programs: allowed,
             env_prefixes,
             http,
+            probe,
             secrets: SecretResolver,
             git_lock: tokio::sync::Mutex::new(()),
             poll_interval: Duration::from_secs(10),
@@ -289,7 +378,8 @@ impl ProcessRunner {
     fn command(&self, program: &str, args: &[String], cwd: &Path) -> Result<Command, String> {
         if !self.allowed_programs.contains(program) {
             return Err(format!(
-                "programme non autorisé : {program} (voir SOCLE_ALLOWED_PROGRAMS)"
+                "programme non autorisé : {program} (l'ajouter à SOCLE_ALLOWED_PROGRAMS, ou à \
+                 AETHERIUM_SOCLE_PROGRAMS derrière la passerelle)"
             ));
         }
         let mut cmd = Command::new(program);
@@ -317,41 +407,36 @@ impl ProcessRunner {
         timeout: Duration,
     ) -> Result<(i32, String, String), String> {
         let mut cmd = self.command(program, args, cwd)?;
-        let mut child = cmd
-            .spawn()
+        let mut group = ProcessGroup::spawn(&mut cmd)
             .map_err(|e| format!("lancement de {program} impossible : {e}"))?;
-        let mut out = child.stdout.take();
-        let mut err = child.stderr.take();
-        let fut = async {
-            let mut o = Vec::new();
-            let mut e = Vec::new();
-            let read_o = async {
-                if let Some(s) = out.as_mut() {
-                    let _ = s.take(MAX_CAPTURE as u64).read_to_end(&mut o).await;
-                }
+        let stdout = group.child.stdout.take();
+        let stderr = group.child.stderr.take();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let end = {
+            let output = async {
+                tokio::join!(
+                    read_all(stdout, MAX_CAPTURE, &mut out),
+                    read_all(stderr, 1024 * 1024, &mut err),
+                );
             };
-            let read_e = async {
-                if let Some(s) = err.as_mut() {
-                    let _ = s.take(1024 * 1024).read_to_end(&mut e).await;
-                }
-            };
-            let (_, _, status) = tokio::join!(read_o, read_e, child.wait());
-            (status, o, e)
+            tokio::pin!(output);
+            // L'appelant qui veut interrompre abandonne la capture entière.
+            let (_keep, never) = StopSignal::channel();
+            group
+                .wait(output, timeout, Duration::from_secs(5), &never)
+                .await
         };
-        match tokio::time::timeout(timeout, fut).await {
-            Ok((Ok(status), o, e)) => Ok((
+        match end {
+            Ok(End::Exited(status)) => Ok((
                 status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&o).into_owned(),
-                String::from_utf8_lossy(&e).into_owned(),
+                String::from_utf8_lossy(&out).into_owned(),
+                String::from_utf8_lossy(&err).into_owned(),
             )),
-            Ok((Err(e), _, _)) => Err(format!("{program} : {e}")),
-            Err(_) => {
-                let _ = child.kill().await;
-                Err(format!(
-                    "{program} : délai dépassé ({}s)",
-                    timeout.as_secs()
-                ))
-            }
+            Ok(_) => Err(format!(
+                "{program} : délai dépassé ({}s)",
+                timeout.as_secs()
+            )),
+            Err(e) => Err(format!("{program} : {e}")),
         }
     }
 
@@ -373,45 +458,34 @@ impl ProcessRunner {
             };
             cmd.env(k, value);
         }
-        let mut child = cmd
-            .spawn()
+        let mut group = ProcessGroup::spawn(&mut cmd)
             .map_err(|err| format!("lancement de {} impossible : {err}", e.program))?;
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let pump = |stream: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>,
-                    level: &'static str| async move {
-            if let Some(s) = stream {
-                let mut lines = BufReader::new(s).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    ctx.logger.log(level, ctx.label, &line).await;
-                }
-            }
-        };
-        let out_stream: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>> =
-            stdout.map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>);
-        let err_stream: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>> =
-            stderr.map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>);
-        let status = {
-            let fut = async {
-                tokio::join!(
-                    pump(out_stream, "out"),
-                    pump(err_stream, "err"),
-                    child.wait()
-                )
-                .2
+        let stdout = group.child.stdout.take();
+        let stderr = group.child.stderr.take();
+        let end = {
+            let output = async {
+                tokio::join!(pump(stdout, "out", ctx), pump(stderr, "err", ctx));
             };
-            tokio::time::timeout(Duration::from_secs(e.timeout_secs.max(1)), fut).await
+            tokio::pin!(output);
+            group
+                .wait(
+                    output,
+                    Duration::from_secs(e.timeout_secs.max(1)),
+                    process::grace_for(&e.program),
+                    ctx.stop,
+                )
+                .await
+                .map_err(|err| format!("{} : {err}", e.program))?
         };
-        let status = match status {
-            Ok(Ok(s)) => s,
-            Ok(Err(err)) => return Err(format!("{} : {err}", e.program)),
-            Err(_) => {
-                let _ = child.kill().await;
+        let status = match end {
+            End::Exited(s) => s,
+            End::TimedOut => {
                 return Err(format!(
                     "{} : délai dépassé ({}s), processus arrêté",
                     e.program, e.timeout_secs
                 ));
             }
+            End::Stopped => return Err(format!("{} arrêté", e.program)),
         };
         let ok_codes = if e.success_codes.is_empty() {
             vec![0]
@@ -443,7 +517,9 @@ impl ProcessRunner {
         if code != 0 {
             return Err(format!(
                 "git {} a échoué (code {code})",
-                args.first().map_or("", String::as_str)
+                args.iter()
+                    .find(|a| !a.starts_with('-') && !a.starts_with("user."))
+                    .map_or("", String::as_str)
             ));
         }
         Ok(out)
@@ -477,8 +553,7 @@ impl ProcessRunner {
             ));
         }
         if push {
-            self.git(&repo_dir, &["pull", "--ff-only", "origin", branch], ctx)
-                .await?;
+            self.sync_branch(&repo_dir, branch, ctx).await?;
         }
 
         let mut changed = false;
@@ -545,7 +620,7 @@ impl ProcessRunner {
             "-c",
             "user.name=socle",
             "-c",
-            "user.email=socle@socle.invalid",
+            GIT_EMAIL_CONFIG,
             "commit",
             "--quiet",
             "-m",
@@ -554,30 +629,18 @@ impl ProcessRunner {
         ];
         commit.extend(files.iter().copied());
         self.git(&repo_dir, &commit, ctx).await?;
-        if push {
-            let refspec = format!("HEAD:{branch}");
-            let mut attempt = 0;
-            loop {
-                attempt += 1;
-                match self
-                    .git(&repo_dir, &["push", "origin", &refspec], ctx)
-                    .await
-                {
-                    Ok(_) => break,
-                    Err(e) if attempt < 3 => {
-                        ctx.logger
-                            .log(
-                                "warn",
-                                ctx.label,
-                                &format!("push refusé ({e}) : rebase puis nouvel essai"),
-                            )
-                            .await;
-                        self.git(&repo_dir, &["pull", "--rebase", "origin", branch], ctx)
-                            .await?;
-                    }
-                    Err(e) => return Err(e),
-                }
+        if push && let Err(e) = self.push_commit(&repo_dir, branch, ctx).await {
+            // Sans cela, ce commit partirait avec la prochaine opération.
+            let _ = self.git(&repo_dir, &["rebase", "--abort"], ctx).await;
+            if let Err(undo) = self
+                .git(&repo_dir, &["reset", "--keep", "HEAD~1"], ctx)
+                .await
+            {
+                return Err(format!(
+                    "{e} ; le commit local n'a pas pu être retiré ({undo})"
+                ));
             }
+            return Err(format!("{e} ; commit local retiré"));
         }
         let sha = self
             .git(&repo_dir, &["rev-parse", "HEAD"], ctx)
@@ -591,6 +654,84 @@ impl ProcessRunner {
             ("gitops_changed".into(), json!(true)),
             ("gitops_commit".into(), json!(sha)),
         ]))
+    }
+
+    /// Aligne la copie de travail sur la branche distante. Les commits locaux
+    /// non poussés sont refusés : ils partiraient en production avec le nôtre.
+    async fn sync_branch(
+        &self,
+        repo: &Path,
+        branch: &str,
+        ctx: &StepContext<'_>,
+    ) -> Result<(), String> {
+        self.git(repo, &["fetch", "origin", branch], ctx).await?;
+        let ahead = self
+            .git(repo, &["log", "--format=%ae", "FETCH_HEAD..HEAD"], ctx)
+            .await?;
+        let authors: Vec<&str> = ahead.lines().filter(|l| !l.is_empty()).collect();
+        if authors.is_empty() {
+            self.git(repo, &["merge", "--ff-only", "FETCH_HEAD"], ctx)
+                .await?;
+            return Ok(());
+        }
+        if authors.iter().any(|a| *a != GIT_EMAIL) {
+            return Err(format!(
+                "{} commit(s) local(aux) absent(s) de origin/{branch} : poussez-les ou retirez-les, \
+                 socle ne publie que ses propres commits",
+                authors.len()
+            ));
+        }
+        ctx.logger
+            .log(
+                "warn",
+                ctx.label,
+                "commit socle resté local après une opération interrompue : retiré",
+            )
+            .await;
+        self.git(repo, &["reset", "--keep", "FETCH_HEAD"], ctx)
+            .await?;
+        Ok(())
+    }
+
+    async fn push_commit(
+        &self,
+        repo: &Path,
+        branch: &str,
+        ctx: &StepContext<'_>,
+    ) -> Result<(), String> {
+        let refspec = format!("HEAD:{branch}");
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match self.git(repo, &["push", "origin", &refspec], ctx).await {
+                Ok(_) => return Ok(()),
+                Err(e) if attempt < 3 => {
+                    ctx.logger
+                        .log(
+                            "warn",
+                            ctx.label,
+                            &format!("push refusé ({e}) : rebase puis nouvel essai"),
+                        )
+                        .await;
+                    self.git(
+                        repo,
+                        &[
+                            "-c",
+                            "user.name=socle",
+                            "-c",
+                            GIT_EMAIL_CONFIG,
+                            "pull",
+                            "--rebase",
+                            "origin",
+                            branch,
+                        ],
+                        ctx,
+                    )
+                    .await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     async fn wait_argo(
@@ -713,7 +854,7 @@ impl ProcessRunner {
         let retries = retries.max(1);
         for attempt in 1..=retries {
             match self
-                .http
+                .probe
                 .get(url)
                 .timeout(Duration::from_secs(timeout.max(1)))
                 .send()
@@ -750,7 +891,8 @@ impl ProcessRunner {
         ))
     }
 
-    async fn prom_value(&self, base: &str, query: &str) -> Result<f64, String> {
+    /// Valeur maximale renvoyée ; `None` si la requête ne renvoie rien.
+    async fn prom_value(&self, base: &str, query: &str) -> Result<Option<f64>, String> {
         let url = format!("{}/api/v1/query", base.trim_end_matches('/'));
         let v: Value = self
             .http
@@ -774,19 +916,55 @@ impl ProcessRunner {
                 .and_then(|s| s.parse::<f64>().ok())
         };
         let data = v.get("data").cloned().unwrap_or(Value::Null);
-        let value = match data.get("resultType").and_then(Value::as_str) {
-            Some("scalar") => data.get("result").and_then(parse).unwrap_or(0.0),
+        let values: Vec<f64> = match data.get("resultType").and_then(Value::as_str) {
+            Some("scalar") => data.get("result").and_then(parse).into_iter().collect(),
             _ => data
                 .get("result")
                 .and_then(Value::as_array)
                 .map(|a| {
                     a.iter()
                         .filter_map(|r| r.get("value").and_then(parse))
-                        .fold(0.0_f64, f64::max)
+                        .collect()
                 })
-                .unwrap_or(0.0),
+                .unwrap_or_default(),
         };
-        Ok(if value.is_nan() { 0.0 } else { value })
+        Ok(values.into_iter().filter(|v| !v.is_nan()).reduce(f64::max))
+    }
+
+    async fn prom_check(
+        &self,
+        base: &str,
+        query: &str,
+        max: f64,
+        samples: u32,
+        interval_secs: u64,
+        ctx: &StepContext<'_>,
+    ) -> Result<StepData, String> {
+        let samples = samples.max(1);
+        let mut last = None;
+        for i in 1..=samples {
+            let message = match self.prom_value(base, query).await? {
+                Some(value) if value > max => {
+                    return Err(format!("indicateur au-dessus du seuil : {value} > {max}"));
+                }
+                Some(value) => {
+                    last = Some(value);
+                    format!("mesure {i}/{samples} : {value} (seuil {max})")
+                }
+                None => format!("mesure {i}/{samples} : pas de donnée"),
+            };
+            ctx.logger.log("info", ctx.label, &message).await;
+            if i < samples {
+                tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+            }
+        }
+        // L'absence de mesure n'est pas une bonne nouvelle : la requête ou la
+        // collecte est en cause, et rien n'a été vérifié.
+        let last = last.ok_or(
+            "aucune mesure n'a renvoyé de donnée : le contrôle n'a rien vérifié \
+             (requête PromQL ou collecte à corriger)",
+        )?;
+        Ok(BTreeMap::from([("prom_last".into(), json!(last))]))
     }
 
     async fn tf_plan_guard(
@@ -956,11 +1134,43 @@ pub async fn expire_silence(http: &reqwest::Client, url: &str, id: &str) -> Resu
         .map_err(|e| format!("expiration du silence {id} impossible : {e}"))
 }
 
+/// Lit un flux jusqu'au bout, en ne gardant que les `max` premiers octets.
+async fn read_all<R: AsyncRead + Unpin>(stream: Option<R>, max: usize, out: &mut Vec<u8>) {
+    if let Some(s) = stream {
+        let mut s = s.take(max as u64);
+        let _ = s.read_to_end(out).await;
+        let _ = tokio::io::copy(&mut s.into_inner(), &mut tokio::io::sink()).await;
+    }
+}
+
+/// Recopie un flux, ligne à ligne, dans le journal de l'opération.
+async fn pump<R: AsyncRead + Unpin>(stream: Option<R>, level: &str, ctx: &StepContext<'_>) {
+    if let Some(s) = stream {
+        let mut reader = BufReader::new(s);
+        while let Some(line) = process::next_line(&mut reader).await {
+            ctx.logger.log(level, ctx.label, &line).await;
+        }
+    }
+}
+
+/// Abandonne une attente ou une sonde dès qu'un arrêt est demandé.
+async fn until_stopped<F>(ctx: &StepContext<'_>, step: F) -> Result<StepData, String>
+where
+    F: Future<Output = Result<StepData, String>>,
+{
+    tokio::select! {
+        result = step => result,
+        _ = ctx.stop.stopped() => Err("étape arrêtée".into()),
+    }
+}
+
 #[async_trait]
 impl StepRunner for ProcessRunner {
     async fn run(&self, step: &Step, ctx: &StepContext<'_>) -> Result<StepData, String> {
         match &step.action {
             StepAction::Exec(e) => self.run_exec(e, ctx).await,
+            // Va toujours à son terme : un push coupé en deux laisserait le
+            // dépôt dans un état inconnu.
             StepAction::GitopsUpdate {
                 repo,
                 branch,
@@ -978,15 +1188,15 @@ impl StepRunner for ProcessRunner {
                 image_ref,
                 timeout_secs,
             } => {
-                self.wait_argo(
+                let wait = self.wait_argo(
                     context,
                     namespace,
                     application,
                     image_ref.as_deref(),
                     *timeout_secs,
                     ctx,
-                )
-                .await
+                );
+                until_stopped(ctx, wait).await
             }
             StepAction::HttpCheck {
                 url,
@@ -995,15 +1205,15 @@ impl StepRunner for ProcessRunner {
                 interval_secs,
                 timeout_secs,
             } => {
-                self.http_check(
+                let check = self.http_check(
                     url,
                     *expect_status,
                     *retries,
                     *interval_secs,
                     *timeout_secs,
                     ctx,
-                )
-                .await
+                );
+                until_stopped(ctx, check).await
             }
             StepAction::PromCheck {
                 prometheus_url,
@@ -1012,25 +1222,9 @@ impl StepRunner for ProcessRunner {
                 samples,
                 interval_secs,
             } => {
-                let samples = (*samples).max(1);
-                let mut last = 0.0;
-                for i in 0..samples {
-                    last = self.prom_value(prometheus_url, query).await?;
-                    ctx.logger
-                        .log(
-                            "info",
-                            ctx.label,
-                            &format!("mesure {}/{samples} : {last} (seuil {max})", i + 1),
-                        )
-                        .await;
-                    if last > *max {
-                        return Err(format!("indicateur au-dessus du seuil : {last} > {max}"));
-                    }
-                    if i + 1 < samples {
-                        tokio::time::sleep(Duration::from_secs(*interval_secs)).await;
-                    }
-                }
-                Ok(BTreeMap::from([("prom_last".into(), json!(last))]))
+                let check =
+                    self.prom_check(prometheus_url, query, *max, *samples, *interval_secs, ctx);
+                until_stopped(ctx, check).await
             }
             StepAction::TfPlanGuard {
                 program,
@@ -1038,8 +1232,8 @@ impl StepRunner for ProcessRunner {
                 planfile,
                 expected,
             } => {
-                self.tf_plan_guard(program, chdir, planfile, expected.as_deref(), ctx)
-                    .await
+                let guard = self.tf_plan_guard(program, chdir, planfile, expected.as_deref(), ctx);
+                until_stopped(ctx, guard).await
             }
             StepAction::Silence {
                 alertmanager_url,
@@ -1049,6 +1243,16 @@ impl StepRunner for ProcessRunner {
             } => {
                 self.silence(alertmanager_url, matchers, *duration_secs, comment, ctx)
                     .await
+            }
+            StepAction::ExpireSilence { alertmanager_url } => {
+                let Some(id) = ctx.data.get("silence_id").and_then(Value::as_str) else {
+                    ctx.logger
+                        .log("info", ctx.label, "aucun silence n'a été posé")
+                        .await;
+                    return Ok(StepData::new());
+                };
+                expire_silence(&self.http, alertmanager_url, id).await?;
+                Ok(StepData::new())
             }
         }
     }

@@ -41,21 +41,23 @@ if impl is None:
 BACKEND = impl.__name__.rsplit(".", 1)[-1]
 IS_STUB = BACKEND == "kem_stub"
 
+PK_BYTES = impl.PK_BYTES
+SK_BYTES = impl.SK_BYTES
+CT_BYTES = impl.CT_BYTES
+
 
 def keygen(*args, **kwargs):
     return impl.keygen(*args, **kwargs)
 
 
 def enc(pk, k_seed=None):
-    # accept optional k_seed for compatibility with stub
-    try:
-        return impl.enc(pk, k_seed)
-    except TypeError:
-        return impl.enc(pk)
+    # Both backends take k_seed; only the stub uses it.
+    return impl.enc(pk, k_seed)
 
 
 def dec(sk, C):
     return impl.dec(sk, C)
 
 
-__all__ = ["keygen", "enc", "dec", "BACKEND", "IS_STUB"]
+__all__ = ["keygen", "enc", "dec", "BACKEND", "IS_STUB",
+           "PK_BYTES", "SK_BYTES", "CT_BYTES"]

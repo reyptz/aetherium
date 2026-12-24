@@ -16,6 +16,7 @@ Coverage:
     - Constant-time comparison
 """
 
+import dataclasses
 import os
 import subprocess
 import sys
@@ -165,6 +166,35 @@ class TestRejection:
 
 # -- Hybrid combiner ----------------------------------------------------------
 
+class TestLengths:
+    @pytest.mark.parametrize(
+        "field", ["C_kyber", "C_x25519", "S_final", "Sigma", "C", "epsilon"])
+    @pytest.mark.parametrize("change", [lambda v: v[:-1], lambda v: v + b"\x00"])
+    def test_malformed_artifact_field_rejected(self, field, change):
+        kp = keygen()
+        artifact, _ = encapsulate(kp.pk)
+        value = change(getattr(artifact, field))
+        if field == "C":
+            malformed = dataclasses.replace(artifact, C=value)
+        else:
+            malformed = _retag(artifact, **{field: value})
+        with pytest.raises(ValueError, match="malformed field"):
+            decapsulate(kp.sk, kp.pk, malformed)
+
+    @pytest.mark.parametrize("change", [lambda v: v[:-1], lambda v: v + b"\x00"])
+    def test_malformed_keys_rejected(self, change):
+        kp = keygen()
+        artifact, _ = encapsulate(kp.pk)
+        with pytest.raises(ValueError, match="Malformed hybrid key"):
+            encapsulate(change(kp.pk))
+        with pytest.raises(ValueError, match="Malformed hybrid key"):
+            decapsulate(change(kp.sk), kp.pk, artifact)
+        with pytest.raises(ValueError, match="Malformed hybrid key"):
+            decapsulate(kp.sk, change(kp.pk), artifact)
+
+
+# -- Hybrid combiner -----------------------------------------------------------
+
 class TestHybrid:
     def test_key_layout(self):
         kp = keygen()
@@ -284,6 +314,11 @@ class TestPrimitives:
         a = bytes([0xFF, 0x00, 0xAA])
         b = bytes([0x0F, 0xF0, 0x55])
         assert xor_bytes(a, b) == bytes([0xF0, 0xF0, 0xFF])
+
+
+    def test_xor_bytes_refuses_different_lengths(self):
+        with pytest.raises(ValueError):
+            xor_bytes(b"\x00\x01", b"\x00")
 
 
 # -- KEM backend tests (real ML-KEM, or stub when opted in) --------------------------------------------------------

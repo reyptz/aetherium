@@ -1,6 +1,10 @@
 ---
 # Installation : ansible-galaxy collection install -r requirements.yml
+# Bornes : une version majeure change des modules, elle se teste avant.
 collections:
   - name: community.general   # lvg, lvol, nmcli, parted, filesystem
+    version: ">=9.0.0,<12.0.0"
   - name: ansible.posix       # selinux, firewalld, acl, mount
+    version: ">=1.5.4,<3.0.0"
   - name: containers.podman   # podman_image, podman_container
+    version: ">=1.10.0,<2.0.0"

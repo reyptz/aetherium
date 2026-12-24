@@ -1,18 +1,18 @@
 //! Notifications (Slack, Microsoft Teams, PagerDuty, webhook générique),
-//! routées par type d'événement et par environnement. Un échec d'envoi est
-//! journalisé mais n'interrompt jamais une opération.
+//! routées par type d'événement et par environnement. Les envois passent par
+//! une file persistée (`engine::notifications`) : un échec est réessayé et
+//! n'interrompt jamais une opération.
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use socle_core::incident::Severity;
-use socle_core::spec::{Channel, Spec};
+use socle_core::spec::Channel;
 
 use crate::secrets::SecretResolver;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
     pub kind: String,
     pub environment: Option<String>,
@@ -43,6 +43,19 @@ impl Event {
     }
 }
 
+/// Envoi d'un événement sur un canal.
+#[derive(Debug, Clone)]
+pub struct Delivery {
+    /// Identifiant croissant dans le temps, transmis au destinataire : un
+    /// envoi répété est reconnaissable.
+    pub id: String,
+    pub channel: String,
+    pub event: Event,
+    pub created_ms: i64,
+    /// Essais effectués, celui en cours compris.
+    pub attempts: i64,
+}
+
 pub struct Notifier {
     http: reqwest::Client,
     secrets: SecretResolver,
@@ -63,32 +76,6 @@ impl Notifier {
         }
     }
 
-    /// Envoi asynchrone (n'attend pas les canaux).
-    pub fn dispatch(self: &Arc<Self>, spec: Arc<Spec>, event: Event) {
-        let routes: Vec<String> = spec
-            .notifications
-            .routes
-            .iter()
-            .filter(|r| r.matches(&event.kind, event.environment.as_deref()))
-            .flat_map(|r| r.channels.iter().cloned())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        if routes.is_empty() {
-            return;
-        }
-        let this = Arc::clone(self);
-        tokio::spawn(async move {
-            for name in routes {
-                if let Some(channel) = spec.notifications.channels.get(&name)
-                    && let Err(e) = this.send(channel, &event).await
-                {
-                    tracing::warn!(canal = %name, événement = %event.kind, "notification non envoyée : {e}");
-                }
-            }
-        });
-    }
-
     fn link(&self, event: &Event) -> Option<String> {
         match (&self.public_url, &event.link) {
             (Some(base), Some(path)) => Some(format!("{base}/{}", path.trim_start_matches('/'))),
@@ -96,13 +83,15 @@ impl Notifier {
         }
     }
 
-    async fn send(&self, channel: &Channel, event: &Event) -> Result<(), String> {
+    pub async fn send(&self, channel: &Channel, delivery: &Delivery) -> Result<(), String> {
+        let event = &delivery.event;
         let secret = self.secrets.resolve(channel.secret_ref()).await?;
         let link = self.link(event);
         let (url, body) = match channel {
             Channel::Webhook { .. } => (
                 secret,
                 json!({
+                    "id": delivery.id,
                     "source": "socle",
                     "event": event.kind,
                     "environment": event.environment,
@@ -151,8 +140,7 @@ impl Notifier {
                 let Some(sev) = event.severity else {
                     return Ok(());
                 };
-                let mut summary = event.title.clone();
-                summary.truncate(1_000);
+                let summary: String = event.title.chars().take(1_000).collect();
                 (
                     "https://events.pagerduty.com/v2/enqueue".to_string(),
                     json!({

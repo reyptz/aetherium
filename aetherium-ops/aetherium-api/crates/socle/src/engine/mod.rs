@@ -4,6 +4,7 @@
 mod backups;
 mod incidents;
 mod maintenance;
+mod notifications;
 mod operations;
 mod views;
 
@@ -24,7 +25,7 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 use crate::executor::StepRunner;
 use crate::model::ApiToken;
-use crate::notify::{Event, Notifier};
+use crate::notify::Notifier;
 use crate::store::Store;
 
 pub use incidents::IncidentPatch;
@@ -41,6 +42,9 @@ pub struct EngineConfig {
     pub worker_id: String,
     /// Durée de bail d'une opération en cours (renouvelé automatiquement).
     pub lease: Duration,
+    /// Période de surveillance d'une opération en cours (demandes d'arrêt,
+    /// publication du journal).
+    pub supervision: Duration,
     /// URL publique de la console (liens des notifications).
     pub public_url: Option<String>,
     /// Gravité minimale d'une alerte pour ouvrir un incident.
@@ -54,6 +58,7 @@ impl EngineConfig {
             repo_root,
             worker_id: format!("{host}-{}", &Uuid::new_v4().simple().to_string()[..8]),
             lease: Duration::from_secs(120),
+            supervision: Duration::from_secs(2),
             public_url: None,
             incident_min_severity: Severity::Sev3,
         }
@@ -65,7 +70,9 @@ pub struct Engine {
     spec_path: Option<PathBuf>,
     store: Store,
     runner: Arc<dyn StepRunner>,
-    notifier: Arc<Notifier>,
+    notifier: Notifier,
+    /// Réveille l'envoi des notifications dès qu'une nouvelle est en attente.
+    pub(crate) outbox: tokio::sync::Notify,
     clock: Clock,
     cfg: EngineConfig,
     http: reqwest::Client,
@@ -79,13 +86,14 @@ impl Engine {
         runner: Arc<dyn StepRunner>,
         cfg: EngineConfig,
     ) -> Self {
-        let notifier = Arc::new(Notifier::new(cfg.public_url.clone()));
+        let notifier = Notifier::new(cfg.public_url.clone());
         Self {
             spec: RwLock::new(Arc::new(spec)),
             spec_path,
             store,
             runner,
             notifier,
+            outbox: tokio::sync::Notify::new(),
             clock: Arc::new(Utc::now),
             cfg,
             http: reqwest::Client::builder()
@@ -196,10 +204,6 @@ impl Engine {
         details: serde_json::Value,
     ) -> AuditDraft {
         AuditDraft::new(p.id.clone(), action, resource, outcome, details)
-    }
-
-    pub(crate) fn notify(&self, event: Event) {
-        self.notifier.dispatch(self.spec(), event);
     }
 
     // -----------------------------------------------------------------------

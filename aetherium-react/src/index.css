@@ -51,10 +51,12 @@
   --shadow-drawer: var(--drawer-shadow);
 
   /* Animations (les courbes --ease-* sont définies dans :root) */
-  --animate-fade-up: fade-up 280ms var(--ease-out) both;
-  --animate-fade-in: fade-in 180ms var(--ease-out) both;
-  --animate-scale-in: scale-in 220ms var(--ease-spring) both;
-  --animate-slide-in: slide-in 300ms var(--ease-out) both;
+  /* `backwards` et non `both` : une transformation conservée après l'animation
+     enfermerait les panneaux `position: fixed` dans la vue. */
+  --animate-fade-up: fade-up 280ms var(--ease-out) backwards;
+  --animate-fade-in: fade-in 180ms var(--ease-out) backwards;
+  --animate-scale-in: scale-in 220ms var(--ease-spring) backwards;
+  --animate-slide-in: slide-in 300ms var(--ease-out) backwards;
   --animate-pulse-ring: pulse-ring 2.4s var(--ease-out) infinite;
 
   @keyframes fade-up {

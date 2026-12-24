@@ -4,9 +4,11 @@
   become: yes
   vars:
     interface_name: "eth0"
-    static_ip: "192.168.19.150"
+    # L'adresse se déclare par serveur (inventory/host_vars/<serveur>.yml :
+    # static_ip, static_ip6). Ici, tous recevraient la même.
     prefix: "24"
     gateway: "192.168.19.1"
+    gateway6: "fd00::1"
     dns1: "192.168.19.130"
     dns2: "8.8.8.8"
     dns_search: "monlab.local"
@@ -143,6 +145,7 @@
         state: present
         autoconnect: yes
         method4: manual
+      when: static_ip is defined
 
     # --- IPv6 configuration (RHCSA objective) ---
     - name: Configure IPv6 static address
@@ -150,26 +153,29 @@
         type: ethernet
         conn_name: "{{ interface_name }}"
         ifname: "{{ interface_name }}"
-        ip6: "fd00::150/64"
-        gw6: "fd00::1"
+        ip6: "{{ static_ip6 }}"
+        gw6: "{{ gateway6 }}"
         method6: manual
         state: present
+      when: static_ip6 is defined
 
     - name: Reload connection
       ansible.builtin.command: nmcli connection up "{{ interface_name }}"
       changed_when: false
       ignore_errors: yes
+      when: static_ip is defined or static_ip6 is defined
 
     # --- Hostname (RHCSA objective) ---
     - name: Set hostname
       ansible.builtin.hostname:
-        name: "rhcsa-lab.monlab.local"
+        name: "{{ inventory_hostname }}.{{ dns_search }}"
 
     - name: Ensure /etc/hosts entry
       ansible.builtin.lineinfile:
         path: /etc/hosts
-        line: "{{ static_ip }} rhcsa-lab.monlab.local rhcsa-lab"
+        line: "{{ static_ip }} {{ inventory_hostname }}.{{ dns_search }} {{ inventory_hostname }}"
         state: present
+      when: static_ip is defined
 
     # --- Verification ---
     - name: Show active firewall zones

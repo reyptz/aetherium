@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { API_BASE, api, asArray, fmtDate, fmtRelative } from '../api'
+import { api, apiText, asArray, downloadText, fmtDate, fmtRelative, statusLabel } from '../api'
+import { SEVERITIES, TRANSITION_LABELS, closingBlocked, nextStatuses, severityTone } from '../operations'
 import Icon from '../components/Icon'
 import {
   ConfirmDialog,
@@ -23,8 +24,12 @@ const TABS = [
   { id: 'governance', label: 'Gouvernance' },
 ]
 
-const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info']
-const INCIDENT_STATUSES = ['acknowledged', 'mitigated', 'resolved', 'closed']
+// Gravités d'Alertmanager et leur traduction par socle.
+const ALERT_SEVERITIES = [
+  { id: 'page', label: 'page (Sev1)' },
+  { id: 'critical', label: 'critical (Sev2)' },
+  { id: 'warning', label: 'warning (Sev3)' },
+]
 
 function useSocle(token, path) {
   const [data, setData] = useState(null)
@@ -247,7 +252,7 @@ function IncidentsTab({ token, environments }) {
     setErr2('')
     try {
       await api(`/v1/socle/incidents/${incident.id}/transition`, { method: 'POST', body: { status, note: note || undefined }, token })
-      setMessage(`Incident ${incident.id} → ${status}.`)
+      setMessage(`Incident ${incident.id} : ${statusLabel(status).toLowerCase()}.`)
       setNote('')
       load()
       if (detail?.id === incident.id) {
@@ -282,11 +287,7 @@ function IncidentsTab({ token, environments }) {
     setBusy(true)
     setErr2('')
     try {
-      const res = await fetch(`${API_BASE}/v1/socle/incidents/${incident.id}/postmortem`, {
-        headers: { Authorization: `Bearer ${token}` },
-      })
-      if (!res.ok) throw new Error(res.statusText || `HTTP ${res.status}`)
-      setPostmortem(await res.text())
+      setPostmortem(await apiText(`/v1/socle/incidents/${incident.id}/postmortem`, { token }))
     } catch (err) {
       setErr2(err.message)
     } finally {
@@ -326,7 +327,7 @@ function IncidentsTab({ token, environments }) {
             Actifs uniquement
           </label>
         </div>
-        <button type="button" className="btn btn-primary" onClick={() => { setForm({ title: '', severity: 'high', environment: '', services: '', summary: '' }); setErr2('') }}>
+        <button type="button" className="btn btn-primary" onClick={() => { setForm({ title: '', severity: 'sev3', environment: '', services: '', summary: '' }); setErr2('') }}>
           Ouvrir un incident
         </button>
       </div>
@@ -343,7 +344,7 @@ function IncidentsTab({ token, environments }) {
               </Field>
               <Field label="Sévérité">
                 <select value={form.severity} onChange={(e) => setForm({ ...form, severity: e.target.value })}>
-                  {SEVERITIES.map((s) => <option key={s} value={s}>{s}</option>)}
+                  {SEVERITIES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
                 </select>
               </Field>
               <Field label="Environnement (optionnel)">
@@ -390,7 +391,7 @@ function IncidentsTab({ token, environments }) {
                   <tr key={inc.id} className="is-clickable" onClick={() => { setDetail(inc); setNote(''); setPostmortem(''); setEditPatch(null) }}>
                     <td className="mono text-[12px] text-ink-3">{inc.id}</td>
                     <td><strong className="font-semibold text-ink">{inc.title}</strong></td>
-                    <td><StatusBadge status={inc.severity === 'critical' || inc.severity === 'high' ? 'error' : inc.severity === 'medium' ? 'warning' : 'neutral'} label={inc.severity} /></td>
+                    <td><StatusBadge tone={severityTone(inc.severity)} label={inc.severity.toUpperCase()} /></td>
                     <td><StatusBadge status={inc.status} /></td>
                     <td className="text-[12.5px] text-ink-2">{inc.environment || '—'}</td>
                     <td className="text-[12.5px] text-ink-2">{inc.commander || '—'}</td>
@@ -414,7 +415,7 @@ function IncidentsTab({ token, environments }) {
                 <div className="flex items-center gap-2.5">
                   <h2 className="text-[15px] font-semibold tracking-tight text-ink">{detail.title}</h2>
                   <StatusBadge status={detail.status} />
-                  <StatusBadge status={detail.severity === 'critical' || detail.severity === 'high' ? 'error' : 'neutral'} label={detail.severity} />
+                  <StatusBadge tone={severityTone(detail.severity)} label={detail.severity.toUpperCase()} />
                 </div>
                 <p className="mono mt-1 text-[12px] text-ink-2">{detail.id} · {detail.environment || 'toutes zones'} · ouvert par {detail.created_by} le {fmtDate(detail.created_at)}</p>
               </div>
@@ -428,12 +429,24 @@ function IncidentsTab({ token, environments }) {
               <div className="grid gap-2">
                 <span className="text-[11px] font-medium uppercase tracking-wider text-ink-3">Transitions</span>
                 <div className="flex flex-wrap gap-2">
-                  {INCIDENT_STATUSES.map((st) => (
-                    <button key={st} type="button" className="btn btn-sm" disabled={busy || detail.status === st} onClick={() => transition(detail, st)}>
-                      → {st}
+                  {nextStatuses(detail).map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={busy || (st === 'closed' && closingBlocked(detail))}
+                      onClick={() => transition(detail, st)}
+                    >
+                      {TRANSITION_LABELS[st]}
                     </button>
                   ))}
+                  {nextStatuses(detail).length === 0 ? <span className="text-[12.5px] text-ink-2">Incident clos.</span> : null}
                 </div>
+                {detail.status === 'resolved' && closingBlocked(detail) ? (
+                  <p className="text-[12.5px] text-ink-2">
+                    Pour clore un incident {detail.severity.toUpperCase()}, renseignez sa cause racine ou le lien du postmortem.
+                  </p>
+                ) : null}
                 <Field label="Note de transition / ajout">
                   <textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)} placeholder="Contexte de la transition…" />
                 </Field>
@@ -497,15 +510,7 @@ function IncidentsTab({ token, environments }) {
                     <button
                       type="button"
                       className="btn btn-sm btn-ghost"
-                      onClick={() => {
-                        const blob = new Blob([postmortem], { type: 'text/markdown' })
-                        const url = URL.createObjectURL(blob)
-                        const a = document.createElement('a')
-                        a.href = url
-                        a.download = `postmortem-${detail.id}.md`
-                        a.click()
-                        URL.revokeObjectURL(url)
-                      }}
+                      onClick={() => downloadText(`postmortem-${detail.id}.md`, postmortem, 'text/markdown')}
                     >
                       Télécharger .md
                     </button>
@@ -562,7 +567,7 @@ function BackupsTab({ token }) {
                 </div>
                 <p className="text-[12px] text-ink-2">Source : {b.source} · RPO {fmtDuration(b.rpo_secs)} · RTO {fmtDuration(b.rto_secs)}</p>
               </div>
-              <StatusBadge status={b.compliant === false ? 'error' : 'ok'} label={b.compliant === false ? 'Non conforme' : 'Conforme'} />
+              <StatusBadge status={b.compliant ? 'ok' : 'error'} label={b.compliant ? 'Conforme' : 'Non conforme'} />
             </header>
             <div className="grid grid-cols-2 gap-px bg-hairline sm:grid-cols-4">
               {[
@@ -657,7 +662,7 @@ function MaintenanceTab({ token, environments }) {
       <SuccessBanner message={message} onDismiss={() => setMessage('')} />
 
       {form ? (
-        <Surface title="Nouvelle fenêtre de maintenance" subtitle="Suspend les gates et crée un silence d'alertes">
+        <Surface title="Nouvelle fenêtre de maintenance" subtitle="Bloque les déploiements et met les alertes en silence">
           <form className="grid gap-4" onSubmit={submit}>
             <div className="grid gap-4 sm:grid-cols-3">
               <Field label="Environnement">
@@ -718,6 +723,7 @@ function MaintenanceTab({ token, environments }) {
 function ComplianceTab({ token }) {
   const [days, setDays] = useState(90)
   const { data, error, loading, load } = useSocle(token, `/v1/socle/compliance?days=${days}`, [days])
+  const [exportError, setExportError] = useState('')
   const report = data && typeof data === 'object' && !Array.isArray(data) ? data : null
 
   return (
@@ -737,20 +743,11 @@ function ComplianceTab({ token }) {
             className="btn btn-ghost"
             onClick={async () => {
               try {
-                const res = await fetch(`${API_BASE}/v1/socle/compliance?days=${days}&format=md`, {
-                  headers: { Authorization: `Bearer ${token}` },
-                })
-                if (!res.ok) throw new Error(res.statusText || `HTTP ${res.status}`)
-                const text = await res.text()
-                const blob = new Blob([text], { type: 'text/markdown' })
-                const url = URL.createObjectURL(blob)
-                const a = document.createElement('a')
-                a.href = url
-                a.download = `socle-compliance-${days}d.md`
-                a.click()
-                URL.revokeObjectURL(url)
-              } catch {
-                load(true)
+                const text = await apiText(`/v1/socle/compliance?days=${days}&format=md`, { token })
+                downloadText(`socle-compliance-${days}d.md`, text, 'text/markdown')
+                setExportError('')
+              } catch (err) {
+                setExportError(err.message)
               }
             }}
           >
@@ -759,7 +756,7 @@ function ComplianceTab({ token }) {
           <button type="button" className="btn" onClick={() => load(true)}>Regénérer</button>
         </div>
       </div>
-      <ErrorBanner error={error} onRetry={() => load(true)} />
+      <ErrorBanner error={error || exportError} onRetry={() => load(true)} />
       {loading ? <Spinner label="Calcul du rapport…" /> : null}
 
       {report ? (
@@ -1125,18 +1122,18 @@ function GovernanceTab({ token }) {
                 <thead>
                   <tr>
                     <th>Ressource</th>
-                    <th>Propriétaire</th>
+                    <th>Opération</th>
                     <th>Acquis</th>
                     <th>Expire</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {locks.map((l, i) => (
-                    <tr key={l.resource || i}>
-                      <td className="mono text-[12.5px] text-ink">{l.resource || l.key || '—'}</td>
-                      <td className="mono text-[12px] text-ink-2">{l.owner || l.holder || '—'}</td>
+                  {locks.map((l) => (
+                    <tr key={l.scope}>
+                      <td className="mono text-[12.5px] text-ink">{l.scope}</td>
+                      <td className="mono text-[12px] text-ink-2">{l.operation_id || l.holder}</td>
                       <td className="tnum text-[12px] text-ink-2">{fmtRelative(l.acquired_at)}</td>
-                      <td className="tnum text-[12px] text-ink-2">{fmtDate(l.expires_at)}</td>
+                      <td className="tnum text-[12px] text-ink-2">{fmtRelative(l.expires_at_ms)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -1164,7 +1161,7 @@ function GovernanceTab({ token }) {
         )}
       </Surface>
 
-      <Surface title="Webhook Alertmanager (/webhooks/alertmanager)" subtitle="Simuler l’ingestion d’une alerte vers le registre d’incidents">
+      <Surface title="Webhook Alertmanager (/webhooks/alertmanager)" subtitle="Envoie une vraie alerte de test : elle ouvre un incident, à résoudre ensuite">
         <form className="grid gap-4" onSubmit={sendAlertWebhook}>
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <Field label="Alertname">
@@ -1172,11 +1169,14 @@ function GovernanceTab({ token }) {
             </Field>
             <Field label="Sévérité">
               <select value={webhookForm.severity} onChange={(e) => setWebhookForm({ ...webhookForm, severity: e.target.value })}>
-                {SEVERITIES.map((s) => <option key={s} value={s}>{s}</option>)}
+                {ALERT_SEVERITIES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
               </select>
             </Field>
             <Field label="Environnement">
-              <input value={webhookForm.environment} onChange={(e) => setWebhookForm({ ...webhookForm, environment: e.target.value })} required />
+              <select value={webhookForm.environment} onChange={(e) => setWebhookForm({ ...webhookForm, environment: e.target.value })} required>
+                <option value="">Sélectionner…</option>
+                {Object.keys(spec?.environments || {}).map((name) => <option key={name} value={name}>{name}</option>)}
+              </select>
             </Field>
             <Field label="Service">
               <input value={webhookForm.service} onChange={(e) => setWebhookForm({ ...webhookForm, service: e.target.value })} required />

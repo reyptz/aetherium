@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { statusLabel } from '../api'
+import { opKind, opSubject } from '../operations'
 
 export default function CommandPalette({
   open,
@@ -55,8 +57,8 @@ export default function CommandPalette({
       list.push({
         id: `op-${op.id}`,
         group: 'Opérations Socle',
-        label: `${op.request?.action?.kind || 'opération'} · ${op.request?.action?.service || op.id}`,
-        hint: op.status,
+        label: `${opKind(op)} · ${opSubject(op)}`,
+        hint: statusLabel(op.status),
         run: () => {
           onNavigate('workloads', 'queue')
           onSelectOp?.(op.id)

@@ -34,6 +34,8 @@ def hkdf(salt: bytes, ikm: bytes, info: bytes = b"", length: int = 64) -> bytes:
 
 
 def xor_bytes(a: bytes, b: bytes) -> bytes:
+    if len(a) != len(b):
+        raise ValueError("xor_bytes: operands differ in length")
     return bytes(x ^ y for x, y in zip(a, b))
 
 

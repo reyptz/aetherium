@@ -1,25 +1,40 @@
+//! Connexion par un fournisseur OIDC (Entra ID, Keycloak, Okta, Google…),
+//! flux « authorization code » avec PKCE.
+//!
+//! L'état de la connexion (state, nonce, vérificateur PKCE) voyage dans un
+//! cookie signé du navigateur : un code obtenu dans un autre navigateur ne
+//! peut pas être rejoué ici, et l'API ne garde rien en mémoire.
+
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use axum::Json;
-use axum::extract::{Query, State};
-use axum::response::Redirect;
-use jsonwebtoken::jwk::JwkSet;
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue, header};
+use axum::response::{IntoResponse, Redirect, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use jsonwebtoken::jwk::{Jwk, JwkSet};
 use jsonwebtoken::{
     Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use url::Url;
 
-use crate::auth::issue_token_for_user;
+use crate::auth::{AuthUser, IdentitySource, issue_token, same_secret};
 use crate::config::{Config, OidcConfig};
 use crate::error::ApiError;
+use crate::extract::Query;
 use crate::state::AppState;
 
 const ISSUER: &str = "aetherium-api";
-const STATE_AUDIENCE: &str = "aetherium-oidc-state";
-const STATE_TTL_SECS: u64 = 600;
+const LOGIN_AUDIENCE: &str = "aetherium-oidc-state";
+const LOGIN_TTL_SECS: i64 = 600;
+const COOKIE: &str = "aetherium_oidc";
+const KEYS_TTL: Duration = Duration::from_secs(600);
 
 const ALLOWED_ALGS: [Algorithm; 8] = [
     Algorithm::RS256,
@@ -32,37 +47,80 @@ const ALLOWED_ALGS: [Algorithm; 8] = [
     Algorithm::ES384,
 ];
 
+/// Connexion en cours, conservée dans le cookie du navigateur.
 #[derive(Debug, Serialize, Deserialize)]
-struct StateClaims {
+struct PendingLogin {
+    state: String,
     nonce: String,
+    verifier: String,
     iss: String,
     aud: String,
-    iat: usize,
-    exp: usize,
+    exp: i64,
+}
+
+impl PendingLogin {
+    fn new() -> Result<Self, ApiError> {
+        Ok(Self {
+            state: random_token()?,
+            nonce: random_token()?,
+            verifier: random_token()?,
+            iss: ISSUER.to_string(),
+            aud: LOGIN_AUDIENCE.to_string(),
+            exp: chrono::Utc::now().timestamp() + LOGIN_TTL_SECS,
+        })
+    }
+
+    /// Défi PKCE : seul le détenteur du vérificateur peut utiliser le code.
+    fn challenge(&self) -> String {
+        URL_SAFE_NO_PAD.encode(Sha256::digest(self.verifier.as_bytes()))
+    }
+
+    fn seal(&self, config: &Config) -> Result<String, ApiError> {
+        encode(
+            &Header::new(Algorithm::HS256),
+            self,
+            &EncodingKey::from_secret(config.jwt_secret.as_bytes()),
+        )
+        .map_err(|error| ApiError::internal(&anyhow::anyhow!("signature de l'état : {error}")))
+    }
+
+    fn open(config: &Config, sealed: &str) -> Option<Self> {
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.set_issuer(&[ISSUER]);
+        validation.set_audience(&[LOGIN_AUDIENCE]);
+        validation.leeway = 0;
+        let key = DecodingKey::from_secret(config.jwt_secret.as_bytes());
+        decode(sealed, &key, &validation)
+            .ok()
+            .map(|data| data.claims)
+    }
+}
+
+/// 256 bits aléatoires, en base64 sans caractère réservé.
+fn random_token() -> Result<String, ApiError> {
+    let mut raw = [0_u8; 32];
+    getrandom::fill(&mut raw)
+        .map_err(|error| ApiError::internal(&anyhow::anyhow!("aléa système : {error}")))?;
+    Ok(URL_SAFE_NO_PAD.encode(raw))
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct Discovery {
+    issuer: String,
     authorization_endpoint: String,
     token_endpoint: String,
     jwks_uri: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Default)]
 struct KeyCache {
     fetched: Option<Instant>,
-    keys: JwkSet,
+    keys: Vec<Jwk>,
 }
 
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
     id_token: Option<String>,
-    #[allow(dead_code)]
-    access_token: Option<String>,
-    #[allow(dead_code)]
-    token_type: Option<String>,
-    #[allow(dead_code)]
-    expires_in: Option<u64>,
     error: Option<String>,
     error_description: Option<String>,
 }
@@ -78,24 +136,57 @@ pub struct CallbackParams {
 pub struct OidcClient {
     cfg: OidcConfig,
     http: reqwest::Client,
+    /// Dossier de l'URL de retour, et si elle est en HTTPS.
+    cookie_path: String,
+    cookie_secure: bool,
     discovery: RwLock<Option<Discovery>>,
     jwks: RwLock<KeyCache>,
 }
 
 impl OidcClient {
-    pub fn new(cfg: OidcConfig) -> Self {
-        Self {
-            cfg,
+    pub fn new(cfg: OidcConfig) -> anyhow::Result<Self> {
+        let redirect = Url::parse(&cfg.redirect_uri).context("AETHERIUM_OIDC_REDIRECT_URI")?;
+        let directory = redirect.path().rsplit_once('/').map_or("", |(dir, _)| dir);
+        Ok(Self {
+            cookie_path: if directory.is_empty() {
+                "/".to_string()
+            } else {
+                directory.to_string()
+            },
+            cookie_secure: redirect.scheme() == "https",
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
                 .build()
-                .unwrap_or_default(),
-            discovery: RwLock::new(None),
-            jwks: RwLock::new(KeyCache {
-                fetched: None,
-                keys: JwkSet { keys: Vec::new() },
-            }),
-        }
+                .context("client HTTP OIDC")?,
+            cfg,
+            discovery: RwLock::default(),
+            jwks: RwLock::default(),
+        })
+    }
+
+    /// Cookie de la connexion en cours ; vide, il efface le précédent.
+    fn cookie(&self, value: &str) -> Result<HeaderValue, ApiError> {
+        let max_age = if value.is_empty() { 0 } else { LOGIN_TTL_SECS };
+        let secure = if self.cookie_secure { "; Secure" } else { "" };
+        // `Lax` : le cookie doit revenir quand le fournisseur redirige ici.
+        HeaderValue::try_from(format!(
+            "{COOKIE}={value}; Path={}; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}",
+            self.cookie_path
+        ))
+        .map_err(|error| ApiError::internal(&anyhow::anyhow!("cookie OIDC : {error}")))
+    }
+
+    async fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        what: &str,
+        url: &str,
+    ) -> Result<T, ApiError> {
+        let response = self.http.get(url).send().await;
+        let value = match response.and_then(reqwest::Response::error_for_status) {
+            Ok(response) => response.json().await,
+            Err(error) => Err(error),
+        };
+        value.map_err(|error| provider_error(&format!("{what} : {error}")))
     }
 
     async fn discovery(&self) -> Result<Discovery, ApiError> {
@@ -103,47 +194,50 @@ impl OidcClient {
             return Ok(discovery);
         }
         let url = format!("{}/.well-known/openid-configuration", self.cfg.issuer);
-        let discovery: Discovery = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|error| {
-                ApiError::bad_gateway(format!("découverte OIDC impossible : {error}"))
-            })?
-            .error_for_status()
-            .map_err(|error| ApiError::bad_gateway(format!("découverte OIDC refusée : {error}")))?
-            .json()
-            .await
-            .map_err(|error| ApiError::bad_gateway(format!("document OIDC illisible : {error}")))?;
+        let discovery: Discovery = self.get_json("découverte", &url).await?;
+        if discovery.issuer.trim_end_matches('/') != self.cfg.issuer {
+            return Err(provider_error(&format!(
+                "le fournisseur se nomme « {} », pas « {} »",
+                discovery.issuer, self.cfg.issuer
+            )));
+        }
         *self.discovery.write().await = Some(discovery.clone());
         Ok(discovery)
     }
 
-    async fn jwks_url(&self) -> Result<String, ApiError> {
-        if let Some(url) = &self.cfg.jwks_url {
-            return Ok(url.clone());
+    /// Clé de signature `kid`. Si le fournisseur ne répond pas, la clé déjà
+    /// connue reste utilisable.
+    async fn signing_key(&self, kid: &str) -> Result<Jwk, ApiError> {
+        let (cached, fresh) = {
+            let cache = self.jwks.read().await;
+            let fresh = cache.fetched.is_some_and(|at| at.elapsed() < KEYS_TTL);
+            (find_key(&cache.keys, kid), fresh)
+        };
+        if let Some(key) = &cached
+            && fresh
+        {
+            return Ok(key.clone());
         }
-        Ok(self.discovery().await?.jwks_uri)
+        match self.fetch_keys().await {
+            Ok(keys) => {
+                let found = find_key(&keys, kid);
+                *self.jwks.write().await = KeyCache {
+                    fetched: Some(Instant::now()),
+                    keys,
+                };
+                found.ok_or_else(|| ApiError::unauthorized("clé de signature OIDC inconnue"))
+            }
+            Err(error) => cached.ok_or(error),
+        }
     }
 
-    async fn refresh_jwks(&self) -> Result<(), ApiError> {
-        let url = self.jwks_url().await?;
-        let keys: JwkSet = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|error| ApiError::bad_gateway(format!("JWKS injoignable : {error}")))?
-            .error_for_status()
-            .map_err(|error| ApiError::bad_gateway(format!("JWKS refusé : {error}")))?
-            .json()
-            .await
-            .map_err(|error| ApiError::bad_gateway(format!("JWKS illisible : {error}")))?;
-        let mut cache = self.jwks.write().await;
-        cache.keys = keys;
-        cache.fetched = Some(Instant::now());
-        Ok(())
+    async fn fetch_keys(&self) -> Result<Vec<Jwk>, ApiError> {
+        let url = match &self.cfg.jwks_url {
+            Some(url) => url.clone(),
+            None => self.discovery().await?.jwks_uri,
+        };
+        let set: JwkSet = self.get_json("clés de signature", &url).await?;
+        Ok(set.keys)
     }
 
     async fn verify_id_token(&self, token: &str, expected_nonce: &str) -> Result<Value, ApiError> {
@@ -156,46 +250,31 @@ impl OidcClient {
         }
         let kid = header
             .kid
-            .clone()
+            .as_deref()
             .ok_or_else(|| ApiError::unauthorized("jeton OIDC sans identifiant de clé"))?;
-        let stale = self
-            .jwks
-            .read()
-            .await
-            .fetched
-            .is_none_or(|at| at.elapsed() > Duration::from_secs(600));
-        if stale || self.jwks.read().await.keys.find(&kid).is_none() {
-            self.refresh_jwks().await?;
-        }
-        let cache = self.jwks.read().await;
-        let jwk = cache
-            .keys
-            .find(&kid)
-            .ok_or_else(|| ApiError::unauthorized("clé de signature OIDC inconnue"))?;
-        let key = DecodingKey::from_jwk(jwk)
+        let key = DecodingKey::from_jwk(&self.signing_key(kid).await?)
             .map_err(|_| ApiError::unauthorized("clé de signature OIDC inutilisable"))?;
         let mut validation = Validation::new(header.alg);
-        validation.set_issuer(&[self.cfg.issuer.as_str()]);
+        // Certains fournisseurs terminent leur identifiant par « / ».
+        let with_slash = format!("{}/", self.cfg.issuer);
+        validation.set_issuer(&[self.cfg.issuer.as_str(), with_slash.as_str()]);
         validation.set_audience(&[self.cfg.client_id.as_str()]);
         validation.leeway = 60;
         let claims = decode::<Value>(token, &key, &validation)
             .map_err(|error| ApiError::unauthorized(format!("jeton OIDC refusé : {error}")))?
             .claims;
-        let nonce = claims
-            .get("nonce")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if nonce != expected_nonce {
+        if claims.get("nonce").and_then(Value::as_str) != Some(expected_nonce) {
             return Err(ApiError::unauthorized("nonce OIDC invalide"));
         }
         Ok(claims)
     }
 
-    async fn exchange_code(&self, code: &str) -> Result<String, ApiError> {
+    async fn exchange_code(&self, code: &str, verifier: &str) -> Result<String, ApiError> {
         let discovery = self.discovery().await?;
-        let form = vec![
+        let form = [
             ("grant_type", "authorization_code"),
             ("code", code),
+            ("code_verifier", verifier),
             ("redirect_uri", self.cfg.redirect_uri.as_str()),
             ("client_id", self.cfg.client_id.as_str()),
             ("client_secret", self.cfg.client_secret.as_str()),
@@ -206,35 +285,24 @@ impl OidcClient {
             .form(&form)
             .send()
             .await
-            .map_err(|error| ApiError::bad_gateway(format!("jeton OIDC injoignable : {error}")))?;
+            .map_err(|error| provider_error(&format!("échange du code : {error}")))?;
         let status = response.status();
-        let body = response
-            .text()
+        let token: TokenResponse = response
+            .json()
             .await
-            .map_err(|error| ApiError::bad_gateway(format!("réponse OIDC illisible : {error}")))?;
-        if !status.is_success() {
-            return Err(ApiError::bad_gateway(format!(
-                "échange OIDC refusé ({}): {}",
-                status.as_u16(),
-                body
-            )));
-        }
-        let token: TokenResponse = serde_json::from_str(&body)
-            .map_err(|error| ApiError::bad_gateway(format!("réponse OIDC non JSON : {error}")))?;
+            .map_err(|error| provider_error(&format!("échange du code ({status}) : {error}")))?;
         if let Some(error) = token.error {
-            let detail = token
-                .error_description
-                .unwrap_or_else(|| "échange refusé".to_string());
-            return Err(ApiError::bad_gateway(format!(
-                "échange OIDC refusé : {error} ({detail})"
+            return Err(provider_error(&format!(
+                "échange du code refusé ({status}) : {error} {}",
+                token.error_description.unwrap_or_default()
             )));
         }
         token
             .id_token
-            .ok_or_else(|| ApiError::bad_gateway("le fournisseur OIDC n'a pas renvoyé d'id_token"))
+            .ok_or_else(|| provider_error(&format!("réponse sans id_token ({status})")))
     }
 
-    pub fn roles_for_groups(&self, groups: &[String]) -> Vec<String> {
+    fn roles_for_groups(&self, groups: &[String]) -> Vec<String> {
         let mut roles = Vec::new();
         for group in groups {
             if let Some(role) = self.cfg.role_map.get(group)
@@ -243,53 +311,80 @@ impl OidcClient {
                 roles.push(role.clone());
             }
         }
-        if roles.is_empty()
-            && let Some(role) = self.cfg.role_map.get("*")
-        {
-            roles.push(role.clone());
-        }
         if roles.is_empty() {
-            roles.push(self.cfg.default_role.clone());
+            let fallback = self.cfg.role_map.get("*");
+            roles.push(fallback.unwrap_or(&self.cfg.default_role).clone());
         }
         roles
     }
+
+    /// Nom de connexion : la claim choisie, sinon la première utilisable. Une
+    /// adresse que le fournisseur dit non vérifiée ne prouve pas une identité.
+    fn username(&self, claims: &Value) -> Result<String, ApiError> {
+        let text = |name: &str| {
+            claims
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        };
+        if let Some(claim) = &self.cfg.username_claim {
+            return text(claim).map(str::to_string).ok_or_else(|| {
+                ApiError::unauthorized(format!("le jeton OIDC ne contient pas « {claim} »"))
+            });
+        }
+        let verified = claims.get("email_verified") != Some(&Value::Bool(false));
+        text("preferred_username")
+            .or_else(|| text("email").filter(|_| verified))
+            .or_else(|| text("sub"))
+            .map(str::to_string)
+            .ok_or_else(|| ApiError::unauthorized("sujet OIDC absent"))
+    }
+
+    fn user(&self, claims: &Value) -> Result<AuthUser, ApiError> {
+        let username = self.username(claims)?;
+        let groups: Vec<String> = claims
+            .get(&self.cfg.groups_claim)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        Ok(AuthUser {
+            name: claims
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(&username)
+                .to_string(),
+            roles: self.roles_for_groups(&groups),
+            username,
+        })
+    }
 }
 
-fn issue_state(config: &Config, nonce: &str) -> Result<String, ApiError> {
-    let now = chrono::Utc::now().timestamp() as usize;
-    let claims = StateClaims {
-        nonce: nonce.to_string(),
-        iss: ISSUER.to_string(),
-        aud: STATE_AUDIENCE.to_string(),
-        iat: now,
-        exp: now + STATE_TTL_SECS as usize,
-    };
-    encode(
-        &Header::new(Algorithm::HS256),
-        &claims,
-        &EncodingKey::from_secret(config.jwt_secret.as_bytes()),
-    )
-    .map_err(|error| {
-        ApiError::new(
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            format!("signature d'état OIDC impossible : {error}"),
-        )
-    })
+fn find_key(keys: &[Jwk], kid: &str) -> Option<Jwk> {
+    keys.iter()
+        .find(|key| key.common.key_id.as_deref() == Some(kid))
+        .cloned()
 }
 
-fn verify_state(config: &Config, token: &str) -> Result<String, ApiError> {
-    let mut validation = Validation::new(Algorithm::HS256);
-    validation.set_issuer(&[ISSUER]);
-    validation.set_audience(&[STATE_AUDIENCE]);
-    validation.leeway = 30;
-    let claims = decode::<StateClaims>(
-        token,
-        &jsonwebtoken::DecodingKey::from_secret(config.jwt_secret.as_bytes()),
-        &validation,
-    )
-    .map_err(|_| ApiError::unauthorized("état OIDC invalide"))?
-    .claims;
-    Ok(claims.nonce)
+/// Le détail peut contenir une URL interne ou la réponse du fournisseur : il
+/// reste dans les journaux.
+fn provider_error(detail: &str) -> ApiError {
+    tracing::warn!("OIDC : {detail}");
+    ApiError::bad_gateway("le fournisseur d'identité n'a pas répondu comme attendu")
+}
+
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value)
 }
 
 fn oidc_client(state: &AppState) -> Result<&OidcClient, ApiError> {
@@ -304,85 +399,203 @@ pub async fn config(State(state): State<AppState>) -> Json<Value> {
         "oidc_enabled": state.oidc.is_some(),
         "local_enabled": !state.config.users.is_empty(),
         "public_url": state.config.public_url,
-        "login_url": if state.oidc.is_some() { Some("/api/auth/oidc/login") } else { None },
+        "login_url": state.oidc.is_some().then_some("/api/auth/oidc/login"),
     }))
 }
 
-pub async fn login(State(state): State<AppState>) -> Result<Redirect, ApiError> {
+pub async fn login(State(state): State<AppState>) -> Result<Response, ApiError> {
     let client = oidc_client(&state)?;
     let discovery = client.discovery().await?;
-    let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let state_token = issue_state(&state.config, &nonce)?;
-    let mut url = Url::parse(&discovery.authorization_endpoint).map_err(|error| {
-        ApiError::bad_gateway(format!("URL d'autorisation OIDC invalide : {error}"))
-    })?;
-    {
-        let mut query = url.query_pairs_mut();
-        query.append_pair("response_type", "code");
-        query.append_pair("client_id", &client.cfg.client_id);
-        query.append_pair("redirect_uri", &client.cfg.redirect_uri);
-        query.append_pair("scope", &client.cfg.scopes.join(" "));
-        query.append_pair("state", &state_token);
-        query.append_pair("nonce", &nonce);
-    }
-    Ok(Redirect::to(url.as_str()))
+    let pending = PendingLogin::new()?;
+    let mut url = Url::parse(&discovery.authorization_endpoint)
+        .map_err(|error| provider_error(&format!("URL d'autorisation : {error}")))?;
+    url.query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", &client.cfg.client_id)
+        .append_pair("redirect_uri", &client.cfg.redirect_uri)
+        .append_pair("scope", &client.cfg.scopes.join(" "))
+        .append_pair("state", &pending.state)
+        .append_pair("nonce", &pending.nonce)
+        .append_pair("code_challenge", &pending.challenge())
+        .append_pair("code_challenge_method", "S256");
+    let cookie = client.cookie(&pending.seal(&state.config)?)?;
+    Ok(([(header::SET_COOKIE, cookie)], Redirect::to(url.as_str())).into_response())
 }
 
+/// Retour du fournisseur. L'utilisateur est dans son navigateur : un échec le
+/// ramène à la console, qui affiche le motif correspondant au code d'erreur.
 pub async fn callback(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(params): Query<CallbackParams>,
-) -> Result<Redirect, ApiError> {
+) -> Result<Response, ApiError> {
+    let client = oidc_client(&state)?;
+    let fragment = match complete_login(&state, client, &headers, params).await {
+        Ok((token, expires_in)) => {
+            format!("access_token={token}&token_type=Bearer&expires_in={expires_in}")
+        }
+        Err((code, error)) => {
+            tracing::warn!("connexion OIDC refusée ({code}) : {error}");
+            format!("error={code}")
+        }
+    };
+    let target = format!("{}/#/auth/callback?{fragment}", state.config.frontend_url);
+    let cookies = [(header::SET_COOKIE, client.cookie("")?)];
+    Ok((cookies, Redirect::to(&target)).into_response())
+}
+
+/// L'erreur porte un code connu de la console : `denied` (refus du
+/// fournisseur), `expired` (cookie absent ou périmé) ou `failed`.
+async fn complete_login(
+    state: &AppState,
+    client: &OidcClient,
+    headers: &HeaderMap,
+    params: CallbackParams,
+) -> Result<(String, u64), (&'static str, ApiError)> {
+    let failed = |error: ApiError| ("failed", error);
     if let Some(error) = params.error {
-        let detail = params
-            .error_description
-            .unwrap_or_else(|| "connexion OIDC refusée".to_string());
-        return Err(ApiError::unauthorized(format!("OIDC : {error} ({detail})")));
+        let detail = params.error_description.unwrap_or_default();
+        let refusal = ApiError::unauthorized(format!("{error} {detail}"));
+        return Err(("denied", refusal));
     }
+    let pending = cookie_value(headers, COOKIE)
+        .and_then(|sealed| PendingLogin::open(&state.config, sealed))
+        .filter(|pending| {
+            params
+                .state
+                .as_deref()
+                .is_some_and(|state| same_secret(state, &pending.state))
+        })
+        .ok_or_else(|| {
+            let hint = format!(
+                "connexion commencée ailleurs ou expirée ; ouvrez la console à l'adresse {}",
+                state.config.public_url
+            );
+            ("expired", ApiError::unauthorized(hint))
+        })?;
     let code = params
         .code
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| ApiError::bad_request("paramètre code OIDC manquant"))?;
-    let state_token = params
-        .state
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| ApiError::bad_request("paramètre state OIDC manquant"))?;
-    let nonce = verify_state(&state.config, &state_token)?;
-    let client = oidc_client(&state)?;
-    let id_token = client.exchange_code(&code).await?;
-    let claims = client.verify_id_token(&id_token, &nonce).await?;
+        .filter(|code| !code.trim().is_empty())
+        .ok_or_else(|| failed(ApiError::bad_request("paramètre code absent")))?;
+    let id_token = client
+        .exchange_code(&code, &pending.verifier)
+        .await
+        .map_err(failed)?;
+    let claims = client
+        .verify_id_token(&id_token, &pending.nonce)
+        .await
+        .map_err(failed)?;
+    let user = client.user(&claims).map_err(failed)?;
+    issue_token(&state.config, &user, IdentitySource::Oidc).map_err(failed)
+}
 
-    let username = claims
-        .get("preferred_username")
-        .or_else(|| claims.get("email"))
-        .or_else(|| claims.get("sub"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::unauthorized("sujet OIDC absent"))?
-        .to_string();
-    let name = claims
-        .get("name")
-        .or_else(|| claims.get("preferred_username"))
-        .and_then(Value::as_str)
-        .unwrap_or(&username)
-        .to_string();
-    let groups = claims
-        .get(&client.cfg.groups_claim)
-        .and_then(Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect::<Vec<_>>()
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn client(username_claim: Option<&str>, redirect_uri: &str) -> OidcClient {
+        OidcClient::new(OidcConfig {
+            issuer: "https://idp.example".into(),
+            client_id: "aetherium".into(),
+            client_secret: "secret".into(),
+            redirect_uri: redirect_uri.into(),
+            scopes: vec!["openid".into()],
+            groups_claim: "groups".into(),
+            username_claim: username_claim.map(str::to_string),
+            role_map: [("ops".to_string(), "operator".to_string())].into(),
+            default_role: "viewer".into(),
+            jwks_url: None,
         })
-        .unwrap_or_default();
-    let roles = client.roles_for_groups(&groups);
-    let (access_token, expires_in) = issue_token_for_user(&state.config, &username, &name, &roles)?;
+        .unwrap()
+    }
 
-    let redirect = format!(
-        "{}/#/auth/callback?access_token={}&token_type=Bearer&expires_in={}",
-        state.config.frontend_url.trim_end_matches('/'),
-        access_token,
-        expires_in
-    );
-    Ok(Redirect::to(&redirect))
+    #[test]
+    fn a_pending_login_only_opens_with_the_right_key() {
+        let config = Config::for_tests();
+        let pending = PendingLogin::new().unwrap();
+        let sealed = pending.seal(&config).unwrap();
+        let opened = PendingLogin::open(&config, &sealed).unwrap();
+        assert_eq!(opened.state, pending.state);
+        assert_eq!(opened.challenge(), pending.challenge());
+        assert!(PendingLogin::open(&Config::for_tests(), &sealed).is_none());
+        // Une session de console n'est pas une connexion en cours.
+        let user = AuthUser {
+            username: "a".into(),
+            name: "a".into(),
+            roles: vec![],
+        };
+        let (session, _) = issue_token(&config, &user, IdentitySource::Local).unwrap();
+        assert!(PendingLogin::open(&config, &session).is_none());
+        // Ni l'inverse.
+        assert!(crate::auth::verify_token(&config, &sealed).is_err());
+    }
+
+    #[test]
+    fn pkce_challenge_matches_the_specification() {
+        // Exemple de la RFC 7636, annexe B.
+        let mut pending = PendingLogin::new().unwrap();
+        pending.verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".into();
+        assert_eq!(
+            pending.challenge(),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+
+    #[test]
+    fn the_cookie_follows_the_callback_address() {
+        let local = client(None, "http://localhost:8080/api/auth/oidc/callback");
+        let cookie = local.cookie("x").unwrap();
+        let cookie = cookie.to_str().unwrap();
+        assert!(cookie.starts_with("aetherium_oidc=x; Path=/api/auth/oidc;"));
+        assert!(cookie.contains("HttpOnly") && !cookie.contains("Secure"));
+        let public = client(None, "https://ops.example/console/api/auth/oidc/callback");
+        let cookie = public.cookie("").unwrap();
+        let cookie = cookie.to_str().unwrap();
+        assert!(cookie.contains("Path=/console/api/auth/oidc;"), "{cookie}");
+        assert!(cookie.contains("Max-Age=0") && cookie.ends_with("; Secure"));
+    }
+
+    #[test]
+    fn cookies_are_found_by_exact_name() {
+        let mut headers = HeaderMap::new();
+        let raw = "autre=1; x_aetherium_oidc=2; aetherium_oidc=3";
+        headers.insert(header::COOKIE, HeaderValue::from_static(raw));
+        assert_eq!(cookie_value(&headers, COOKIE), Some("3"));
+        assert_eq!(cookie_value(&headers, "absent"), None);
+    }
+
+    #[test]
+    fn usernames_come_from_trustworthy_claims() {
+        let default = client(None, "https://ops.example/cb");
+        let name = |claims: Value| default.username(&claims).unwrap();
+        assert_eq!(
+            name(json!({"preferred_username": "alice", "sub": "1"})),
+            "alice"
+        );
+        assert_eq!(name(json!({"email": "a@ex.org", "sub": "1"})), "a@ex.org");
+        assert_eq!(
+            name(json!({"email": "a@ex.org", "email_verified": false, "sub": "1"})),
+            "1"
+        );
+        let chosen = client(Some("oid"), "https://ops.example/cb");
+        let claims = json!({"preferred_username": "alice", "oid": "42"});
+        assert_eq!(chosen.username(&claims).unwrap(), "42");
+        // La claim choisie est absente : pas de repli silencieux.
+        assert!(
+            chosen
+                .username(&json!({"preferred_username": "alice"}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn groups_give_roles() {
+        let client = client(None, "https://ops.example/cb");
+        let user = client
+            .user(&json!({"sub": "1", "groups": ["ops", "inconnu"]}))
+            .unwrap();
+        assert_eq!(user.roles, ["operator"]);
+        assert_eq!(client.user(&json!({"sub": "1"})).unwrap().roles, ["viewer"]);
+    }
 }

@@ -23,7 +23,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use socle_core::audit::{AuditDraft, AuditEvent, GENESIS_HASH};
 use socle_core::incident::Incident;
-use socle_core::operation::Operation;
+use socle_core::operation::{Interruption, OpStatus, Operation};
 use socle_core::release::Release;
 use socle_core::{CoreError, format_ts, now_micros};
 
@@ -31,6 +31,7 @@ use crate::error::{Error, Result};
 use crate::model::{
     ApiToken, Deployment, LogLine, MaintenanceStatus, MaintenanceWindow, OperationFilter, Versioned,
 };
+use crate::notify::Delivery;
 
 const SCHEMA_VERSION: i64 = 1;
 const DEFAULT_DATABASE: &str = "aetherium";
@@ -46,6 +47,7 @@ const MAINTENANCE: &str = "socle_maintenance_windows";
 const AUDIT: &str = "socle_audit_events";
 const LOCKS: &str = "socle_locks";
 const TOKENS: &str = "socle_api_tokens";
+const NOTIFICATIONS: &str = "socle_notifications";
 const META: &str = "socle_meta";
 
 /// Exécute le bloc dans une transaction, rejouée sur erreur passagère
@@ -182,8 +184,16 @@ fn decode_operation(doc: &Document) -> Result<Versioned<Operation>> {
     let mut v: Versioned<Operation> = versioned(doc)?;
     // Le statut de référence est celui de la racine (mis à jour atomiquement
     // lors de la réservation par un worker).
-    if let Some(s) = socle_core::operation::OpStatus::parse(&get_str(doc, "status")?) {
+    if let Some(s) = OpStatus::parse(&get_str(doc, "status")?) {
         v.value.status = s;
+    }
+    // Demande d'interruption : posée à la racine pendant que le worker détient
+    // l'opération, sans toucher à `version` (il pourra toujours la clôturer).
+    if let Ok(d) = doc.get_document("interrupt") {
+        v.value.interruption = Some(
+            bson::from_document(d.clone())
+                .map_err(|e| Error::internal(format!("interruption illisible : {e}")))?,
+        );
     }
     Ok(v)
 }
@@ -192,6 +202,13 @@ fn decode_operation(doc: &Document) -> Result<Versioned<Operation>> {
 fn opt_eq(filter: &mut Document, key: &str, value: Option<&str>) {
     if let Some(v) = value {
         filter.insert(key, v);
+    }
+}
+
+fn active_incident(fingerprint: &str) -> Document {
+    doc! {
+        "fingerprint": fingerprint,
+        "status": { "$in": ["open", "acknowledged", "mitigated"] },
     }
 }
 
@@ -273,6 +290,7 @@ impl Store {
             AUDIT,
             LOCKS,
             TOKENS,
+            NOTIFICATIONS,
             META,
         ] {
             if !existing.iter().any(|n| n == name) {
@@ -313,6 +331,12 @@ impl Store {
         self.index(LOCKS, doc! { "holder": 1 }, false).await?;
         self.index(LOCKS, doc! { "operation_id": 1 }, false).await?;
         self.index(TOKENS, doc! { "token_hash": 1 }, true).await?;
+        self.index(
+            NOTIFICATIONS,
+            doc! { "state": 1, "next_attempt_ms": 1 },
+            false,
+        )
+        .await?;
         self.coll(META)
             .update_one(
                 doc! { "_id": "schema_version" },
@@ -577,6 +601,62 @@ impl Store {
         claimed.map(|d| get_str(&d, "_id")).transpose()
     }
 
+    /// Demande l'interruption d'une opération en cours. `false` si elle ne
+    /// l'est plus, ou si une demande est déjà enregistrée.
+    pub async fn request_interrupt(
+        &self,
+        id: &str,
+        interruption: &Interruption,
+        audit: AuditDraft,
+    ) -> Result<bool> {
+        let record = to_data(interruption)?;
+        in_transaction!(self, s => {
+            let res = self
+                .coll(OPERATIONS)
+                .update_one(
+                    doc! { "_id": id, "status": "running", "interrupt": Bson::Null },
+                    doc! { "$set": { "interrupt": record.clone() } },
+                )
+                .session(&mut *s)
+                .await?;
+            let recorded = res.matched_count == 1;
+            if recorded {
+                self.append_audit_tx(s, audit.clone()).await?;
+            }
+            Ok(recorded)
+        })
+    }
+
+    pub async fn interruption(&self, id: &str) -> Result<Option<Interruption>> {
+        let found = self
+            .coll(OPERATIONS)
+            .find_one(doc! { "_id": id })
+            .projection(doc! { "interrupt": 1 })
+            .await?;
+        found
+            .as_ref()
+            .and_then(|d| d.get_document("interrupt").ok())
+            .map(|d| {
+                bson::from_document(d.clone())
+                    .map_err(|e| Error::internal(format!("interruption illisible : {e}")))
+            })
+            .transpose()
+    }
+
+    /// Demandes d'approbation, de la plus ancienne à la plus récente.
+    pub async fn awaiting_approval(&self) -> Result<Vec<Versioned<Operation>>> {
+        self.find_all(
+            OPERATIONS,
+            doc! { "status": "awaiting_approval" },
+            doc! { "created_at": 1, "_id": 1 },
+            None,
+        )
+        .await?
+        .iter()
+        .map(decode_operation)
+        .collect()
+    }
+
     /// Remet une opération réservée dans la file (verrou occupé), avec délai.
     pub async fn requeue_operation(&self, id: &str, not_before_ms: i64) -> Result<()> {
         self.coll(OPERATIONS)
@@ -635,20 +715,46 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// Opérations terminées d'un type donné pour un sujet, plus récentes d'abord.
-    pub async fn finished_operations(
+    /// Opérations réussies d'un type donné pour un sujet, plus récentes d'abord.
+    pub async fn succeeded_operations(
         &self,
-        env: Option<&str>,
+        env: &str,
         kinds: &[&str],
         subject: &str,
         limit: i64,
     ) -> Result<Vec<Operation>> {
-        let mut filter = doc! {
+        self.operations_with_status(env, kinds, subject, &[OpStatus::Succeeded], limit)
+            .await
+    }
+
+    /// Opérations exécutées (réussies ou non), plus récentes d'abord.
+    pub async fn finished_operations(
+        &self,
+        env: &str,
+        kinds: &[&str],
+        subject: &str,
+        limit: i64,
+    ) -> Result<Vec<Operation>> {
+        let executed = [OpStatus::Succeeded, OpStatus::Failed, OpStatus::RolledBack];
+        self.operations_with_status(env, kinds, subject, &executed, limit)
+            .await
+    }
+
+    async fn operations_with_status(
+        &self,
+        env: &str,
+        kinds: &[&str],
+        subject: &str,
+        statuses: &[OpStatus],
+        limit: i64,
+    ) -> Result<Vec<Operation>> {
+        let statuses: Vec<&str> = statuses.iter().map(|s| s.as_str()).collect();
+        let filter = doc! {
+            "environment": env,
             "subject": subject,
             "kind": { "$in": kinds },
-            "status": { "$in": ["succeeded", "failed", "rolled_back"] },
+            "status": { "$in": statuses },
         };
-        opt_eq(&mut filter, "environment", env);
         self.find_all(
             OPERATIONS,
             filter,
@@ -722,8 +828,12 @@ impl Store {
                 }
             })
             .collect();
-        self.coll(LOGS).insert_many(docs).await?;
-        Ok(())
+        // Un lot rejoué après une erreur réseau peut être déjà en partie écrit.
+        match self.coll(LOGS).insert_many(docs).ordered(false).await {
+            Ok(_) => Ok(()),
+            Err(e) if is_duplicate_key(&e) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub async fn last_log_seq(&self, operation_id: &str) -> Result<i64> {
@@ -863,7 +973,13 @@ impl Store {
     // Incidents
     // -----------------------------------------------------------------------
 
-    pub async fn insert_incident(&self, i: &Incident, audit: AuditDraft) -> Result<()> {
+    /// Enregistre un incident. Si un incident actif porte déjà la même
+    /// empreinte, il est renvoyé et rien n'est écrit.
+    pub async fn insert_incident(
+        &self,
+        i: &Incident,
+        audit: AuditDraft,
+    ) -> Result<Option<Incident>> {
         let record = doc! {
             "_id": &i.id,
             "status": i.status.as_str(),
@@ -876,12 +992,23 @@ impl Store {
             "data": to_data(i)?,
         };
         in_transaction!(self, s => {
+            // Deux transactions simultanées s'opposent sur le maillon d'audit :
+            // la seconde est rejouée et voit alors l'incident de la première.
+            if let Some(fingerprint) = &i.fingerprint
+                && let Some(d) = self
+                    .coll(INCIDENTS)
+                    .find_one(active_incident(fingerprint))
+                    .session(&mut *s)
+                    .await?
+            {
+                return Ok(Some(decode(&d)?));
+            }
             self.coll(INCIDENTS)
                 .insert_one(record.clone())
                 .session(&mut *s)
                 .await?;
             self.append_audit_tx(s, audit.clone()).await?;
-            Ok(())
+            Ok(None)
         })
     }
 
@@ -960,10 +1087,7 @@ impl Store {
         fingerprint: &str,
     ) -> Result<Option<Versioned<Incident>>> {
         self.coll(INCIDENTS)
-            .find_one(doc! {
-                "fingerprint": fingerprint,
-                "status": { "$in": ["open", "acknowledged", "mitigated"] },
-            })
+            .find_one(active_incident(fingerprint))
             .sort(doc! { "created_at": -1, "_id": -1 })
             .await?
             .as_ref()
@@ -1085,6 +1209,134 @@ impl Store {
         .iter()
         .map(|d| get_str(d, "_id"))
         .collect()
+    }
+
+    // -----------------------------------------------------------------------
+    // Notifications en attente d'envoi
+    // -----------------------------------------------------------------------
+
+    pub async fn enqueue_notifications(&self, deliveries: &[Delivery]) -> Result<()> {
+        if deliveries.is_empty() {
+            return Ok(());
+        }
+        let docs = deliveries
+            .iter()
+            .map(|d| {
+                Ok(doc! {
+                    "_id": &d.id,
+                    "channel": &d.channel,
+                    "dedup_key": d.event.dedup_key.clone(),
+                    // JSON texte : les données d'un événement sont libres.
+                    "event": serde_json::to_string(&d.event)?,
+                    "created_ms": d.created_ms,
+                    "attempts": 0_i64,
+                    "next_attempt_ms": d.created_ms,
+                    "state": "pending",
+                    "last_error": Bson::Null,
+                })
+            })
+            .collect::<Result<Vec<Document>>>()?;
+        self.coll(NOTIFICATIONS).insert_many(docs).await?;
+        Ok(())
+    }
+
+    /// Réserve la prochaine notification à envoyer. Elle redevient disponible
+    /// à `retry_ms` si l'instance disparaît pendant l'envoi.
+    pub async fn claim_notification(&self, now_ms: i64, retry_ms: i64) -> Result<Option<Delivery>> {
+        let claimed = self
+            .coll(NOTIFICATIONS)
+            .find_one_and_update(
+                doc! { "state": "pending", "next_attempt_ms": { "$lte": now_ms } },
+                doc! {
+                    "$set": { "next_attempt_ms": retry_ms },
+                    "$inc": { "attempts": 1_i64 },
+                },
+            )
+            .sort(doc! { "next_attempt_ms": 1, "_id": 1 })
+            .return_document(ReturnDocument::After)
+            .await?;
+        claimed
+            .map(|d| {
+                Ok(Delivery {
+                    id: get_str(&d, "_id")?,
+                    channel: get_str(&d, "channel")?,
+                    event: serde_json::from_str(&get_str(&d, "event")?)?,
+                    created_ms: get_i64(&d, "created_ms")?,
+                    attempts: get_i64(&d, "attempts")?,
+                })
+            })
+            .transpose()
+    }
+
+    /// Une notification plus ancienne, sur le même canal et le même sujet,
+    /// attend-elle encore ? (ouverture puis résolution d'une même alerte)
+    pub async fn earlier_notification(&self, d: &Delivery) -> Result<bool> {
+        let Some(key) = &d.event.dedup_key else {
+            return Ok(false);
+        };
+        let n = self
+            .coll(NOTIFICATIONS)
+            .count_documents(doc! {
+                "state": "pending", "channel": &d.channel, "dedup_key": key,
+                "_id": { "$lt": &d.id },
+            })
+            .await?;
+        Ok(n > 0)
+    }
+
+    /// Rend une notification réservée sans la compter comme un essai.
+    pub async fn postpone_notification(&self, id: &str, next_attempt_ms: i64) -> Result<()> {
+        self.coll(NOTIFICATIONS)
+            .update_one(
+                doc! { "_id": id },
+                doc! {
+                    "$set": { "next_attempt_ms": next_attempt_ms },
+                    "$inc": { "attempts": -1_i64 },
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn notification_sent(&self, id: &str) -> Result<()> {
+        self.coll(NOTIFICATIONS)
+            .delete_one(doc! { "_id": id })
+            .await?;
+        Ok(())
+    }
+
+    /// Échec d'envoi : nouvel essai à `next_attempt_ms`, ou abandon (`None`).
+    pub async fn notification_failed(
+        &self,
+        id: &str,
+        error: &str,
+        next_attempt_ms: Option<i64>,
+    ) -> Result<()> {
+        let mut set = doc! { "last_error": error };
+        match next_attempt_ms {
+            Some(at) => set.insert("next_attempt_ms", at),
+            None => set.insert("state", "abandoned"),
+        };
+        self.coll(NOTIFICATIONS)
+            .update_one(doc! { "_id": id }, doc! { "$set": set })
+            .await?;
+        Ok(())
+    }
+
+    /// Notifications non envoyées : (en attente, abandonnées).
+    pub async fn count_notifications(&self) -> Result<(u64, u64)> {
+        let coll = self.coll(NOTIFICATIONS);
+        Ok((
+            coll.count_documents(doc! { "state": "pending" }).await?,
+            coll.count_documents(doc! { "state": "abandoned" }).await?,
+        ))
+    }
+
+    pub async fn purge_notifications(&self, before_ms: i64) -> Result<()> {
+        self.coll(NOTIFICATIONS)
+            .delete_many(doc! { "state": "abandoned", "created_ms": { "$lt": before_ms } })
+            .await?;
+        Ok(())
     }
 
     // -----------------------------------------------------------------------

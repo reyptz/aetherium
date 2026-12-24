@@ -3,12 +3,12 @@ import { api, saveSession } from '../api'
 import Icon from './Icon'
 import { ErrorBanner, Field, Spinner } from './ui'
 
-export default function Login({ onLogin }) {
+export default function Login({ onLogin, notice = '' }) {
   const [config, setConfig] = useState(null)
   const [configError, setConfigError] = useState('')
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
-  const [error, setError] = useState('')
+  const [error, setError] = useState(notice)
   const [busy, setBusy] = useState(false)
 
   const [attempt, setAttempt] = useState(0)

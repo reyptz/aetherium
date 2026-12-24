@@ -132,6 +132,7 @@ policies:
     auto_rollback: true
   strict:
     approvals: 1
+    approval_timeout: 7d # au-delà, la demande est annulée et doit être resoumise
     require_change_ticket: true
     change_ticket_pattern: "^CHG-[0-9]{3,}$"
     require_tests: true
@@ -161,7 +162,7 @@ services:
     slo:
       availability: 99.9
       error_rate_query: >-
-        sum(rate(app_http_requests_total{namespace="erp-{env}",status=~"5.."}[5m]))
+        (sum(rate(app_http_requests_total{namespace="erp-{env}",status=~"5.."}[5m])) or vector(0))
         / clamp_min(sum(rate(app_http_requests_total{namespace="erp-{env}"}[5m])), 1)
       max_error_rate: 0.01
       verification_window: 10m
@@ -181,8 +182,10 @@ services:
 # -----------------------------------------------------------------------------
 # Sauvegardes — objectif RPO 15 min / RTO 1 h en production.
 # socle pilote les VMs et Kubernetes, surveille le RPO de chaque politique et
-# mesure le RTO par des exercices hebdomadaires. Base MongoDB de l'ERP sur
-# Amazon DocumentDB : PITR natif contrôlé toutes les 15 min, rétention
+# mesure le RTO par des exercices hebdomadaires. La cadence (`every`) doit être
+# plus courte que le RPO : à égalité, la moindre durée d'exécution le dépasse.
+# Base MongoDB de l'ERP sur
+# Amazon DocumentDB : PITR natif contrôlé toutes les 10 min, rétention
 # quotidienne par AWS Backup (35 j). Un MongoDB autogéré se déclare avec
 # `source: { kind: mongodb, target: <vm>, replica_set: <nom> }` (Percona
 # Backup for MongoDB) et un `drill.target` distinct de la production.
@@ -200,7 +203,7 @@ backups:
       copies:
         - "s3:s3.gra.io.cloud.ovh.net/aetherium-prod-dr/restic/rhel"
         - "s3:s3.fr-par.scw.cloud/aetherium-prod-dr/restic/rhel"
-    every: 15m
+    every: 10m
     rpo: 15m
     rto: 1h
     retention: { last: 8, hourly: 24, daily: 7, weekly: 4, monthly: 12 }
@@ -209,20 +212,20 @@ backups:
     environment: prod
     description: Objets et volumes Kubernetes de l'ERP (Velero)
     source: { kind: kubernetes, target: eks-prod, namespaces: [erp-prod] }
-    every: 1h
+    every: 45m
     rpo: 1h
     rto: 1h
     retention: { daily: 7, weekly: 4 }
     drill: { every: 7d }
   docdb-erp:
     environment: prod
-    description: DocumentDB (MongoDB) — fraîcheur du PITR vérifiée toutes les 15 min (RPO réel), restauration PITR hebdomadaire mesurée (RTO)
+    description: DocumentDB (MongoDB) — fraîcheur du PITR vérifiée toutes les 10 min (RPO réel), restauration PITR hebdomadaire mesurée (RTO)
     source:
       kind: command
       backup: [ansible-playbook, "--inventory=localhost,", --connection=local, "--extra-vars=socle_docdb_action=check socle_operation={operation} rpo_seconds=900", infrastructure/ansible/playbooks/docdb_pitr.yml]
       drill: [ansible-playbook, "--inventory=localhost,", --connection=local, "--extra-vars=socle_docdb_action=drill socle_operation={operation}", infrastructure/ansible/playbooks/docdb_pitr.yml]
       timeout: 2h
-    every: 15m
+    every: 10m
     rpo: 15m
     rto: 1h
     # Rétention effective : AWS Backup (35 j, infrastructure/terraform/aws) ; déclarée ici pour la revue.
@@ -281,7 +284,7 @@ notifications:
     ops-teams: { kind: teams, webhook: "env:SOCLE_TEAMS_WEBHOOK" }
     astreinte: { kind: pagerduty, routing_key: "env:SOCLE_PAGERDUTY_KEY" }
   routes:
-    - events: ["operation.awaiting_approval", "operation.failed", "operation.rolled_back", "operation.emergency", "drift.detected", "maintenance.*"]
+    - events: ["operation.awaiting_approval", "operation.failed", "operation.rolled_back", "operation.interrupted", "operation.expired", "operation.emergency", "drift.detected", "maintenance.*"]
       channels: [ops-slack, ops-teams]
     - events: ["incident.*", "backup.rpo_breach"]
       channels: [ops-slack, astreinte]

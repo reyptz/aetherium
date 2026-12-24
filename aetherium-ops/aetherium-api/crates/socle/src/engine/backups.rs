@@ -17,30 +17,30 @@ impl Engine {
         let Some(policy) = spec.backups.get(name) else {
             return Ok(None);
         };
-        let ops = self
-            .store
-            .finished_operations(
-                Some(&policy.environment),
-                &["backup", "restore_drill"],
-                name,
-                500,
-            )
-            .await?;
-        let runs: Vec<BackupRun> = ops
-            .iter()
-            .filter_map(|o| {
+        // Requêtes séparées par type : une sauvegarde toutes les 10 minutes
+        // repousserait vite l'exercice hebdomadaire hors d'une liste commune.
+        let env = policy.environment.as_str();
+        let mut runs = Vec::new();
+        for (kind, run) in [
+            (OperationKind::Backup, RunKind::Backup),
+            (OperationKind::RestoreDrill, RunKind::Drill),
+        ] {
+            let kinds = [kind.as_str()];
+            let last = self.store.finished_operations(env, &kinds, name, 1).await?;
+            let last_ok = self
+                .store
+                .succeeded_operations(env, &kinds, name, 1)
+                .await?;
+            runs.extend(last.iter().chain(&last_ok).filter_map(|o| {
                 Some(BackupRun {
-                    kind: if o.kind() == OperationKind::Backup {
-                        RunKind::Backup
-                    } else {
-                        RunKind::Drill
-                    },
+                    kind: run,
                     succeeded: o.status == OpStatus::Succeeded,
-                    started_at: o.started_at?,
+                    // Refusée au moment de démarrer : l'essai compte quand même.
+                    started_at: o.started_at.unwrap_or(o.created_at),
                     finished_at: o.finished_at?,
                 })
-            })
-            .collect();
+            }));
+        }
         Ok(Some(backup::status(name, policy, &runs, self.now())))
     }
 
@@ -172,7 +172,7 @@ impl Engine {
                     e.environment = Some(env.to_string());
                     e.severity = Some(incident.severity);
                     e.link = Some(format!("#/incidents/{}", incident.id));
-                    self.notify(e);
+                    self.notify(e).await;
                 }
             } else if status.rpo_compliant
                 && let Some(active) = self.store.find_active_incident(&fingerprint).await?
@@ -196,7 +196,7 @@ impl Engine {
             for env in &stack.environments {
                 let last = self
                     .store
-                    .finished_operations(Some(env), &["infra_plan"], name, 1)
+                    .finished_operations(env, &["infra_plan"], name, 1)
                     .await?;
                 let due = last
                     .first()
@@ -217,6 +217,8 @@ impl Engine {
         }
 
         self.reap_expired().await?;
+        self.expire_approvals().await?;
+        self.purge_notifications().await?;
         self.expire_maintenance().await?;
         Ok(())
     }

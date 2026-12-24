@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { THEME_KEY, api, asArray, clearSession, loadSession, saveSession } from './api'
+import { SESSION_EXPIRED, THEME_KEY, api, asArray, clearSession, loadSession, saveSession } from './api'
 import CommandPalette from './components/CommandPalette'
 import Login from './components/Login'
 import Shell from './components/Shell'
@@ -12,11 +12,20 @@ import Shinra from './views/Shinra'
 import SocleOps from './views/SocleOps'
 import Workloads from './views/Workloads'
 
+const OIDC_ERRORS = {
+  denied: 'Le fournisseur d’identité a refusé la connexion.',
+  expired: 'La connexion a pris trop de temps ou a été ouverte dans un autre navigateur. Recommencez.',
+  failed: 'La connexion auprès du fournisseur d’identité a échoué. Recommencez ou prévenez un administrateur.',
+}
+
 function readOidcCallback() {
   const hash = window.location.hash || ''
   if (!hash.includes('/auth/callback')) return null
   const query = hash.split('?')[1] || ''
   const params = new URLSearchParams(query)
+  const failure = params.get('error')
+  // Message fixe : le contenu de l'adresse n'est jamais affiché tel quel.
+  if (failure) return { error: OIDC_ERRORS[failure] || OIDC_ERRORS.failed }
   const accessToken = params.get('access_token')
   if (!accessToken) return null
   return { accessToken, expiresIn: params.get('expires_in') }
@@ -31,6 +40,8 @@ export default function App() {
   const [view, setView] = useState('overview')
   const [workloadsTab, setWorkloadsTab] = useState('socle')
   const [refreshKey, setRefreshKey] = useState(0)
+  const [loginNotice, setLoginNotice] = useState('')
+  const [refreshAttempt, setRefreshAttempt] = useState(0)
   const [booting, setBooting] = useState(true)
   const [theme, setTheme] = useState(() => localStorage.getItem(THEME_KEY) || 'dark')
   const [paletteOpen, setPaletteOpen] = useState(false)
@@ -64,15 +75,25 @@ export default function App() {
       const callback = readOidcCallback()
       if (callback) {
         cleanHash()
+        if (callback.error) {
+          if (!cancelled) {
+            setLoginNotice(callback.error)
+            setBooting(false)
+          }
+          return
+        }
         try {
           const user = await api('/auth/me', { token: callback.accessToken })
           if (!cancelled) {
             setSession(saveSession({ token: callback.accessToken, user, expires_in: callback.expiresIn }))
             setView('overview')
           }
-        } catch {
+        } catch (err) {
           clearSession()
-          if (!cancelled) setSession(null)
+          if (!cancelled) {
+            setLoginNotice(err.message)
+            setSession(null)
+          }
         } finally {
           if (!cancelled) setBooting(false)
         }
@@ -84,9 +105,12 @@ export default function App() {
         try {
           const user = await api('/auth/me', { token: current.token })
           if (!cancelled) setSession({ ...current, user })
-        } catch {
-          clearSession()
-          if (!cancelled) setSession(null)
+        } catch (err) {
+          // API arrêtée ou en redémarrage : la session reste valable.
+          if (err.status === 401 || err.status === 403) {
+            clearSession()
+            if (!cancelled) setSession(null)
+          }
         }
       }
       if (!cancelled) setBooting(false)
@@ -96,6 +120,19 @@ export default function App() {
     return () => {
       cancelled = true
     }
+  }, [])
+
+  useEffect(() => {
+    function onExpired(event) {
+      // Réponse tardive à un jeton déjà remplacé : la session a changé depuis.
+      if (event.detail !== loadSession()?.token && loadSession()) return
+      clearSession()
+      setSession(null)
+      setPaletteOpen(false)
+      setLoginNotice('Votre session a expiré. Reconnectez-vous.')
+    }
+    window.addEventListener(SESSION_EXPIRED, onExpired)
+    return () => window.removeEventListener(SESSION_EXPIRED, onExpired)
   }, [])
 
   // Rafraîchissement automatique du jeton JWT (POST /api/auth/refresh) avant expiration.
@@ -117,10 +154,14 @@ export default function App() {
             )
           }
         })
-        .catch(() => {})
+        // Nouvel essai tant que le jeton est valable ; ensuite l'API le refuse
+        // et la session se ferme avec un message.
+        .catch((err) => {
+          if (err.status !== 401 && Date.now() < session.expires_at) setRefreshAttempt((n) => n + 1)
+        })
     }, delay)
     return () => clearTimeout(timer)
-  }, [session?.token, session?.expires_at, session?.user])
+  }, [session?.token, session?.expires_at, session?.user, refreshAttempt])
 
   useEffect(() => {
     if (!session?.token) return
@@ -165,6 +206,7 @@ export default function App() {
   }, [])
 
   function handleLogin(nextSession) {
+    setLoginNotice('')
     setSession(nextSession)
     setView('overview')
     setRefreshKey((value) => value + 1)
@@ -186,7 +228,7 @@ export default function App() {
   }
 
   if (!session?.token) {
-    return <Login onLogin={handleLogin} />
+    return <Login onLogin={handleLogin} notice={loginNotice} />
   }
 
   const token = session.token

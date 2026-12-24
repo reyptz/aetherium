@@ -61,10 +61,30 @@ fn command_step(
     Ok(exec(title, program, args, None, timeout))
 }
 
+/// `velero … --wait` rend 0 même si la sauvegarde ou la restauration finit en
+/// `Failed` ou `PartiallyFailed` : seule la phase finale fait foi.
+fn velero_completed(context: &str, resource: &str, name: &str) -> Step {
+    exec(
+        "Contrôle du résultat Velero",
+        "kubectl",
+        vec![
+            format!("--context={context}"),
+            "--namespace=velero".into(),
+            "wait".into(),
+            "--for=jsonpath={.status.phase}=Completed".into(),
+            format!("{resource}.velero.io/{name}"),
+            "--timeout=60s".into(),
+        ],
+        None,
+        90,
+    )
+}
+
 pub(super) fn plan_backup(ctx: &PlanContext<'_>, name: &str) -> Result<Plan> {
     let policy = policy_for(ctx, name)?;
     let env = ctx.request.environment.as_str();
     let mut outputs = BTreeMap::new();
+    let mut verify = Vec::new();
     let step = match &policy.source {
         BackupSource::Files(f) => ansible_playbook(
             ctx.spec,
@@ -115,6 +135,7 @@ pub(super) fn plan_backup(ctx: &PlanContext<'_>, name: &str) -> Result<Plan> {
             if let Some(loc) = &k.storage_location {
                 args.push(format!("--storage-location={loc}"));
             }
+            verify.push(velero_completed(&t.context, "backups", &backup_name));
             outputs.insert("snapshot".to_string(), backup_name);
             exec("Sauvegarde Velero", "velero", args, None, 7_200)
         }
@@ -129,6 +150,7 @@ pub(super) fn plan_backup(ctx: &PlanContext<'_>, name: &str) -> Result<Plan> {
             policy.rpo
         ),
         steps: vec![step],
+        verify,
         locks: vec![format!("backup:{name}")],
         outputs,
         ..Plan::default()
@@ -154,6 +176,7 @@ pub(super) fn plan_restore(
             "la restauration à un instant donné n'est disponible que pour MongoDB (PBM) ou les commandes fournisseur",
         ));
     }
+    let mut verify = Vec::new();
     let step = match &policy.source {
         BackupSource::Files(f) => ansible_playbook(
             ctx.spec,
@@ -198,11 +221,13 @@ pub(super) fn plan_restore(
             let snapshot = ctx.snapshot.ok_or_else(|| {
                 CoreError::invalid("aucune sauvegarde Velero réussie à restaurer")
             })?;
+            let restore_name = format!("socle-restore-{tail}");
+            verify.push(velero_completed(&t.context, "restores", &restore_name));
             let mut args = vec![
                 format!("--kubecontext={}", t.context),
                 "restore".into(),
                 "create".into(),
-                format!("socle-restore-{tail}"),
+                restore_name,
                 format!("--from-backup={snapshot}"),
                 "--wait".into(),
             ];
@@ -245,6 +270,7 @@ pub(super) fn plan_restore(
                 .unwrap_or_default()
         ),
         steps: vec![step],
+        verify,
         locks: vec![format!("backup:{name}"), format!("env:{env}:restore")],
         ..Plan::default()
     })
@@ -260,6 +286,8 @@ pub(super) fn plan_drill(ctx: &PlanContext<'_>, name: &str) -> Result<Plan> {
     let env = ctx.request.environment.as_str();
     let tail = op_tail(ctx.operation_id);
     let mut steps = Vec::new();
+    let mut verify = Vec::new();
+    let mut finally = Vec::new();
     match &policy.source {
         BackupSource::Files(f) => {
             let target = drill.target.as_deref().unwrap_or(&f.target);
@@ -317,6 +345,8 @@ pub(super) fn plan_drill(ctx: &PlanContext<'_>, name: &str) -> Result<Plan> {
                 .iter()
                 .map(|n| format!("{n}:{n}-drill"))
                 .collect();
+            let restore_name = format!("socle-drill-{tail}");
+            verify.push(velero_completed(&t.context, "restores", &restore_name));
             steps.push(exec(
                 "Exercice de restauration Velero",
                 "velero",
@@ -324,7 +354,7 @@ pub(super) fn plan_drill(ctx: &PlanContext<'_>, name: &str) -> Result<Plan> {
                     format!("--kubecontext={}", t.context),
                     "restore".into(),
                     "create".into(),
-                    format!("socle-drill-{tail}"),
+                    restore_name,
                     format!("--from-backup={snapshot}"),
                     format!("--namespace-mappings={}", mapping.join(",")),
                     "--wait".into(),
@@ -339,7 +369,8 @@ pub(super) fn plan_drill(ctx: &PlanContext<'_>, name: &str) -> Result<Plan> {
             ];
             delete.extend(k.namespaces.iter().map(|n| format!("{n}-drill")));
             delete.extend(["--wait=true".to_string(), "--ignore-not-found".to_string()]);
-            steps.push(exec(
+            // Même après un échec : un reste d'exercice fausserait le suivant.
+            finally.push(exec(
                 "Nettoyage de l'exercice",
                 "kubectl",
                 delete,
@@ -369,6 +400,8 @@ pub(super) fn plan_drill(ctx: &PlanContext<'_>, name: &str) -> Result<Plan> {
             policy.rto
         ),
         steps,
+        verify,
+        finally,
         locks: vec![format!("backup:{name}")],
         ..Plan::default()
     })

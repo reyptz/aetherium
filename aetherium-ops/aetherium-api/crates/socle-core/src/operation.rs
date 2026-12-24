@@ -294,9 +294,10 @@ impl OpStatus {
             (self, next),
             (S::AwaitingApproval, S::Queued | S::Rejected | S::Cancelled)
                 | (S::Queued, S::Running | S::Cancelled)
+                // Running → Cancelled : interrompue avant sa première étape.
                 | (
                     S::Running,
-                    S::Queued | S::Succeeded | S::Failed | S::RolledBack
+                    S::Queued | S::Succeeded | S::Failed | S::RolledBack | S::Cancelled
                 )
         )
     }
@@ -438,6 +439,10 @@ pub enum StepAction {
         duration_secs: u64,
         comment: String,
     },
+    /// Lève le silence posé par une étape précédente de la même opération.
+    ExpireSilence {
+        alertmanager_url: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -456,6 +461,10 @@ pub struct Plan {
     /// Étapes de compensation exécutées si l'exécution ou la vérification échoue.
     #[serde(default)]
     pub rollback: Vec<Step>,
+    /// Étapes jouées quoi qu'il arrive, en dernier (levée de silence,
+    /// nettoyage) ; leur échec est signalé sans changer le résultat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finally: Vec<Step>,
     /// Verrous à détenir pendant l'exécution.
     #[serde(default)]
     pub locks: Vec<String>,
@@ -480,6 +489,7 @@ impl Plan {
             ("exécution", &self.steps),
             ("vérification", &self.verify),
             ("retour arrière", &self.rollback),
+            ("clôture", &self.finally),
         ] {
             for (i, step) in steps.iter().enumerate() {
                 lines.push(format!(
@@ -615,6 +625,7 @@ impl StepAction {
                     duration_secs
                 )
             }
+            StepAction::ExpireSilence { .. } => "lever le silence Alertmanager".into(),
         }
     }
 }
@@ -653,6 +664,26 @@ pub struct Outcome {
     pub data: BTreeMap<String, serde_json::Value>,
 }
 
+/// Demande d'interruption d'une opération en cours.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Interruption {
+    pub by: String,
+    #[serde(default)]
+    pub reason: String,
+    pub at: DateTime<Utc>,
+}
+
+impl Interruption {
+    /// « Interrompue par alice (motif) ».
+    pub fn describe(&self) -> String {
+        if self.reason.is_empty() {
+            format!("Interrompue par {}", self.by)
+        } else {
+            format!("Interrompue par {} ({})", self.by, self.reason)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Operation {
     pub id: String,
@@ -671,6 +702,11 @@ pub struct Operation {
     pub required_approvals: u32,
     #[serde(default)]
     pub approvals: Vec<Approval>,
+    /// Échéance de la demande d'approbation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interruption: Option<Interruption>,
     pub resolved: Resolved,
     #[serde(default)]
     pub outcome: Option<Outcome>,
@@ -731,7 +767,9 @@ impl Operation {
                 self.status.as_str()
             )));
         }
-        if approver == self.requested_by {
+        // Un même compte peut se présenter avec une casse différente selon le
+        // fournisseur d'identité.
+        if approver.eq_ignore_ascii_case(&self.requested_by) {
             return Err(CoreError::forbidden(
                 "principe des quatre yeux : le demandeur ne peut pas approuver sa propre opération",
             ));
@@ -739,7 +777,7 @@ impl Operation {
         if self
             .approvals
             .iter()
-            .any(|a| a.approver == approver && a.plan_hash == self.plan_hash)
+            .any(|a| a.approver.eq_ignore_ascii_case(approver) && a.plan_hash == self.plan_hash)
         {
             return Err(CoreError::Conflict(format!(
                 "{approver} s'est déjà prononcé sur cette opération"
@@ -809,6 +847,8 @@ mod tests {
             gates: vec![],
             required_approvals: required,
             approvals: vec![],
+            approval_expires_at: None,
+            interruption: None,
             resolved: Resolved::default(),
             outcome: None,
         }
@@ -822,8 +862,17 @@ mod tests {
                 .is_err()
         );
         assert!(
+            o.decide("Alice", ApprovalDecision::Approved, "", Utc::now())
+                .is_err(),
+            "la casse ne contourne pas les quatre yeux"
+        );
+        assert!(
             !o.decide("bob", ApprovalDecision::Approved, "ok", Utc::now())
                 .expect("bob")
+        );
+        assert!(
+            o.decide("BOB", ApprovalDecision::Approved, "encore", Utc::now())
+                .is_err()
         );
         assert!(
             o.decide("bob", ApprovalDecision::Approved, "encore", Utc::now())
@@ -852,6 +901,13 @@ mod tests {
         .expect("refus");
         assert_eq!(o.status, OpStatus::Rejected);
         assert!(o.finished_at.is_some());
+    }
+
+    #[test]
+    fn empty_finally_keeps_existing_plan_hashes() {
+        let plan = Plan::default();
+        let json = serde_json::to_string(&plan).expect("json");
+        assert!(!json.contains("finally"), "{json}");
     }
 
     #[test]

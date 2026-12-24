@@ -23,6 +23,11 @@
     socle_exclude: []
     socle_retention: {}
     check_subset: "5%"
+    # Le dépôt mêle plusieurs politiques et plusieurs serveurs : sans ce filtre,
+    # « latest » rendrait les fichiers d'une autre machine.
+    latest_filter:
+      - "--tag=socle,policy={{ socle_policy }}"
+      - "--host={{ ansible_facts.nodename }}"
 
   pre_tasks:
     - name: Refuser une exécution sans ciblage explicite (--limit)
@@ -143,7 +148,11 @@
 
         - name: Restaurer
           ansible.builtin.command:
-            argv: [restic, restore, "{{ socle_snapshot | default('latest') }}", --target, "{{ socle_restore_target }}"]
+            argv: >-
+              {{ ['restic', 'restore', snapshot, '--target', socle_restore_target]
+                 + (latest_filter if snapshot == 'latest' else []) }}
+          vars:
+            snapshot: "{{ socle_snapshot | default('latest') }}"
 
     # -------------------------------------------------------------- drill
     - name: Exercice de restauration
@@ -152,7 +161,7 @@
       block:
         - name: Restaurer dans un dossier jetable
           ansible.builtin.command:
-            argv: [restic, restore, latest, "--tag=socle,policy={{ socle_policy }}", --target, "{{ socle_restore_target }}"]
+            argv: "{{ ['restic', 'restore', 'latest', '--target', socle_restore_target] + latest_filter }}"
 
         - name: Compter les fichiers restaurés
           ansible.builtin.find:

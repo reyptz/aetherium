@@ -22,7 +22,7 @@ groups:
           /
           sum(rate(app_http_requests_total{route="/invoices"}[6h]))
 
-      - record: sli:api_invoices_latency_p95:ratio_rate30d
+      - record: sli:api_invoices_latency_seconds:p95_5m
         expr: |
           histogram_quantile(0.95,
             sum(rate(app_http_request_duration_seconds_bucket{route="/invoices"}[5m])) by (le)
@@ -55,8 +55,8 @@ groups:
           service: api-invoices
         annotations:
           summary: "API /invoices error budget is burning fast (2h burn rate > 14.4x)"
-          description: "The 2-hour burn rate indicates the error budget will be exhausted within 2 hours if the current failure rate continues."
-          runbook_url: "https://wiki.internal/runbooks/api-invoices"
+          description: "The 2-hour burn rate indicates the 30-day error budget will be exhausted in about 2 days if the current failure rate continues."
+          runbook_url: "https://github.com/reyptz/aetherium/blob/main/aetherium-ops/docs/sre/runbooks/api-invoices-down.md"
 
       - alert: APIInvoicesSlowBurn
         expr: error_budget:api_invoices_availability:burn_rate_6h > 2
@@ -67,8 +67,8 @@ groups:
           service: api-invoices
         annotations:
           summary: "API /invoices error budget is burning slowly (6h burn rate > 2x)"
-          description: "The 6-hour burn rate indicates the error budget may be exhausted within days."
-          runbook_url: "https://wiki.internal/runbooks/api-invoices"
+          description: "The 6-hour burn rate indicates the 30-day error budget will be exhausted in about 2 weeks if the current failure rate continues."
+          runbook_url: "https://github.com/reyptz/aetherium/blob/main/aetherium-ops/docs/sre/runbooks/api-invoices-down.md"
 
       - alert: APIInvoicesLatencyHigh
         expr: |
@@ -79,6 +79,7 @@ groups:
         labels:
           severity: warning
           team: billing
+          service: api-invoices
         annotations:
           summary: "API /invoices p95 latency > 300ms"
           description: "95% of requests on /invoices are slower than 300ms."
@@ -92,6 +93,7 @@ groups:
         labels:
           severity: critical
           team: billing
+          service: api-invoices
         annotations:
           summary: "API /invoices error rate > 1%"
           description: "More than 1% of requests on /invoices return a 5xx status."
@@ -106,7 +108,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "API invoices pod CPU > 80%"
+          summary: "API invoices pod uses more than 0.8 CPU core"
 
       - alert: APIInvoicesMemoryHigh
         expr: |

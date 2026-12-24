@@ -19,6 +19,7 @@ Les `ExternalSecret` sont identiques ; seul le `SecretStore` change (l'injection
 ## Exemples
 
 - `secret-store.yaml` : configure ESO pour lire AWS Secrets Manager.
-- `external-secret.yaml` : crée un Kubernetes Secret synchronisé depuis le vault.
+- `external-secret.yaml` : crée un Kubernetes Secret synchronisé depuis le coffre,
+  par environnement (`erp/dev/db`, `erp/staging/db`, `erp/prod/db`).
 - `vault-policy.hcl` : politique Vault minimale pour l'application ERP.
 - `secret-store-vault.yaml` : SecretStore ESO adossé à Vault (on-premise).

@@ -23,9 +23,9 @@ scrape_configs:
   - job_name: alertmanager
     static_configs:
       - targets: ['alertmanager:9093']
-  # Plan de contrôle socle : opérations,
-  # incidents ouverts, conformité RPO/RTO des sauvegardes.
+  # aetherium-api (AETHERIUM_METRICS_BIND) : moteurs embarqués, opérations,
+  # incidents ouverts, conformité RPO/RTO des sauvegardes, leurres.
   - job_name: socle
     metrics_path: /metrics
     static_configs:
-      - targets: ['socle:8080']
+      - targets: ['api:9464']

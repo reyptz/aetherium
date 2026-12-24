@@ -23,13 +23,13 @@ use socle_core::operation::{
 use socle_core::rbac::{Principal, PrincipalKind};
 use socle_core::release::{Evidence, NewRelease, Release, VulnSummary};
 use socle_core::spec::Spec;
-use tokio::sync::watch;
 
 use crate::api::{self, AppState};
 use crate::auth::{Authenticator, OidcConfig};
 use crate::engine::{Engine, EngineConfig, IncidentPatch};
 use crate::executor::ProcessRunner;
 use crate::model::{LogLine, OperationFilter};
+use crate::runtime::{self, Workers};
 use crate::store::Store;
 
 // ---------------------------------------------------------------------------
@@ -127,7 +127,8 @@ enum Command {
     Approve(DecisionArgs),
     /// Refuse une opération (motif obligatoire).
     Reject(RejectArgs),
-    /// Annule une opération non démarrée.
+    /// Annule une opération en attente, ou interrompt une opération en cours
+    /// (arrêt de l'étape puis retour arrière).
     Cancel(CancelArgs),
     /// Incidents.
     #[command(subcommand)]
@@ -147,7 +148,7 @@ enum Command {
 
 #[derive(Args)]
 struct ServeArgs {
-    #[arg(long, env = "SOCLE_BIND", default_value = "0.0.0.0:8080")]
+    #[arg(long, env = "SOCLE_BIND", default_value = "127.0.0.1:8080")]
     bind: String,
     /// Nombre de workers d'exécution.
     #[arg(long, env = "SOCLE_WORKERS", default_value_t = 2)]
@@ -561,7 +562,15 @@ fn load_spec(path: &PathBuf) -> anyhow::Result<Spec> {
 async fn local_engine(g: &Global) -> anyhow::Result<Arc<Engine>> {
     let spec = load_spec(&g.spec)?;
     let store = Store::connect(&g.database).await?;
-    let runner = Arc::new(ProcessRunner::new(g.repo_root.clone(), None, Vec::new()));
+    let programs = std::env::var("SOCLE_ALLOWED_PROGRAMS")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.split(',').map(|p| p.trim().to_string()).collect());
+    let runner = Arc::new(ProcessRunner::new(
+        g.repo_root.clone(),
+        programs,
+        Vec::new(),
+    ));
     Ok(Arc::new(Engine::new(
         spec,
         Some(g.spec.clone()),
@@ -640,7 +649,11 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         command => {
             let b = backend(&g).await?;
-            dispatch(&b, command, out).await
+            let result = dispatch(&b, command, out).await;
+            if let Backend::Local { engine, .. } = &b {
+                runtime::deliver_remaining(engine).await;
+            }
+            result
         }
     }
 }
@@ -669,38 +682,7 @@ async fn serve(g: &Global, a: ServeArgs) -> anyhow::Result<()> {
     });
     let auth = Arc::new(Authenticator::new(Arc::clone(&engine), oidc));
 
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let mut tasks = Vec::new();
-    for _ in 0..a.workers.max(1) {
-        let (engine, mut stop) = (Arc::clone(&engine), stop_rx.clone());
-        tasks.push(tokio::spawn(async move {
-            while !*stop.borrow() {
-                match engine.run_next().await {
-                    Ok(Some(_)) => continue,
-                    Ok(None) => {}
-                    Err(e) => tracing::error!("worker : {e}"),
-                }
-                tokio::select! {
-                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
-                    _ = stop.changed() => {}
-                }
-            }
-        }));
-    }
-    if !a.no_scheduler {
-        let (engine, mut stop) = (Arc::clone(&engine), stop_rx.clone());
-        tasks.push(tokio::spawn(async move {
-            while !*stop.borrow() {
-                if let Err(e) = engine.scheduler_tick().await {
-                    tracing::error!("ordonnanceur : {e}");
-                }
-                tokio::select! {
-                    () = tokio::time::sleep(Duration::from_secs(30)) => {}
-                    _ = stop.changed() => {}
-                }
-            }
-        }));
-    }
+    let workers = Arc::new(Workers::spawn(&engine, a.workers, !a.no_scheduler));
 
     let app = api::router(AppState {
         engine: Arc::clone(&engine),
@@ -717,39 +699,17 @@ async fn serve(g: &Global, a: ServeArgs) -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION")
     );
     axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            tracing::info!("arrêt demandé : fin des opérations en cours…");
-            let _ = stop_tx.send(true);
+        .with_graceful_shutdown({
+            let workers = Arc::clone(&workers);
+            async move {
+                runtime::shutdown_signal().await;
+                tracing::info!("arrêt demandé : fin des opérations en cours…");
+                workers.request_stop();
+            }
         })
         .await?;
-    let _ = tokio::time::timeout(Duration::from_secs(300), futures_join(tasks)).await;
+    workers.finish().await;
     Ok(())
-}
-
-async fn futures_join(tasks: Vec<tokio::task::JoinHandle<()>>) {
-    for t in tasks {
-        let _ = t.await;
-    }
-}
-
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let term = async {
-        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            s.recv().await;
-        }
-    };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
-    tokio::select! {
-        () = ctrl_c => {}
-        () = term => {}
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1461,14 +1421,17 @@ async fn dispatch(b: &Backend, command: Command, out: Output) -> anyhow::Result<
             }
         }
         Command::Ops(OpsCmd::Logs { id, follow }) => {
-            let op = if follow {
-                follow_operation(b, &id).await?
-            } else {
-                print_logs(b, &id, 0).await.map(|_| ())?;
-                b.operation(&id).await?
-            };
             if follow {
+                let op = follow_operation(b, &id, out).await?;
+                if out == Output::Json {
+                    print_json(&serde_json::to_value(&op)?);
+                }
                 return Ok(exit_for(&op));
+            }
+            if out == Output::Json {
+                print_json(&serde_json::to_value(b.logs(&id, 0).await?)?);
+            } else {
+                print_logs(b, &id, 0, out).await?;
             }
         }
         Command::Approve(a) => {
@@ -1660,7 +1623,11 @@ async fn dispatch(b: &Backend, command: Command, out: Output) -> anyhow::Result<
         }
         Command::Token(TokenCmd::Revoke { id }) => {
             b.revoke_token(&id).await?;
-            println!("✓ jeton {id} révoqué");
+            if out == Output::Json {
+                print_json(&json!({"revoked": id}));
+            } else {
+                println!("✓ jeton {id} révoqué");
+            }
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -1688,15 +1655,17 @@ async fn change(
     }
     let final_op = match (b, op.status) {
         // Mode local : pas de worker, on exécute immédiatement.
-        (Backend::Local { engine, .. }, OpStatus::Queued) => {
-            let done = engine.run_now(&op.id).await?;
+        (Backend::Local { engine, principal }, OpStatus::Queued) => {
+            let done = run_local(engine, principal, &op.id).await?;
             if out == Output::Text {
-                print_logs(b, &op.id, 0).await?;
+                print_logs(b, &op.id, 0, out).await?;
                 println!("\n{}", outcome_line(&done));
             }
             done
         }
-        (Backend::Remote(_), OpStatus::Queued) if c.wait => follow_operation(b, &op.id).await?,
+        (Backend::Remote(_), OpStatus::Queued) if c.wait => {
+            follow_operation(b, &op.id, out).await?
+        }
         _ => op,
     };
     if out == Output::Json {
@@ -1729,25 +1698,55 @@ fn exit_for(op: &Operation) -> ExitCode {
     }
 }
 
-async fn print_logs(b: &Backend, id: &str, after: i64) -> anyhow::Result<i64> {
+/// Exécute l'opération ici. Un premier Ctrl-C l'interrompt proprement
+/// (retour arrière compris), un second arrête tout.
+async fn run_local(engine: &Engine, principal: &Principal, id: &str) -> anyhow::Result<Operation> {
+    let run = engine.run_now(id);
+    tokio::pin!(run);
+    tokio::select! {
+        done = &mut run => return Ok(done?),
+        () = runtime::shutdown_signal() => {}
+    }
+    eprintln!(
+        "interruption demandée : arrêt de l'étape puis retour arrière (Ctrl-C pour tout arrêter)"
+    );
+    if let Err(e) = engine.cancel(principal, id, "Ctrl-C").await {
+        eprintln!("interruption impossible : {e}");
+    }
+    tokio::select! {
+        done = &mut run => Ok(done?),
+        () = runtime::shutdown_signal() => {
+            bail!("arrêt immédiat : vérifiez l'état réel avant de relancer {id}")
+        }
+    }
+}
+
+/// Affiche les nouvelles lignes ; en sortie JSON, le journal va sur stderr.
+async fn print_logs(b: &Backend, id: &str, after: i64, out: Output) -> anyhow::Result<i64> {
     let mut last = after;
     for l in b.logs(id, after).await? {
         last = l.seq;
         let ts = socle_core::format_ts(&l.ts);
-        println!("{} {:<5} {} │ {}", &ts[11..19], l.level, l.step, l.message);
+        let line = format!("{} {:<5} {} │ {}", &ts[11..19], l.level, l.step, l.message);
+        if out == Output::Json {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
     }
     Ok(last)
 }
 
-async fn follow_operation(b: &Backend, id: &str) -> anyhow::Result<Operation> {
+async fn follow_operation(b: &Backend, id: &str, out: Output) -> anyhow::Result<Operation> {
     let mut last = 0;
     loop {
-        last = print_logs(b, id, last).await?;
+        last = print_logs(b, id, last, out).await?;
         let op = b.operation(id).await?;
         if op.status.is_terminal() || op.status == OpStatus::AwaitingApproval {
-            last = print_logs(b, id, last).await?;
-            let _ = last;
-            println!("\n{}", outcome_line(&op));
+            print_logs(b, id, last, out).await?;
+            if out == Output::Text {
+                println!("\n{}", outcome_line(&op));
+            }
             return Ok(op);
         }
         tokio::time::sleep(Duration::from_secs(2)).await;

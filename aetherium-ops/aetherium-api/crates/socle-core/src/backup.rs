@@ -43,23 +43,16 @@ pub struct BackupStatus {
     pub source: String,
     pub rpo_secs: u64,
     pub rto_secs: u64,
+    /// Date des données protégées : **début** de la dernière sauvegarde
+    /// réussie (ce qui est écrit pendant la copie n'y est pas forcément).
     pub last_success: Option<DateTime<Utc>>,
     pub last_attempt: Option<DateTime<Utc>>,
     pub age_secs: Option<i64>,
     pub rpo_compliant: bool,
+    /// Conformité globale : RPO tenu, exercices à jour et dans le RTO.
+    pub compliant: bool,
     pub next_due: DateTime<Utc>,
     pub drill: Option<DrillStatus>,
-}
-
-impl BackupStatus {
-    /// Conformité globale : RPO tenu et exercices à jour et dans le RTO.
-    pub fn compliant(&self) -> bool {
-        self.rpo_compliant
-            && self
-                .drill
-                .as_ref()
-                .is_none_or(|d| !d.overdue && d.within_rto != Some(false))
-    }
 }
 
 pub fn status(
@@ -72,7 +65,7 @@ pub fn status(
     let last_success = backups
         .clone()
         .filter(|r| r.succeeded)
-        .map(|r| r.finished_at)
+        .map(|r| r.started_at)
         .max();
     let last_attempt = backups.map(|r| r.started_at).max();
     let age = last_success.map(|t| (now - t).num_seconds());
@@ -98,6 +91,7 @@ pub fn status(
         }
     });
 
+    let rpo_compliant = age.is_some_and(|a| a <= rpo);
     BackupStatus {
         policy: name.to_string(),
         environment: policy.environment.clone(),
@@ -107,7 +101,11 @@ pub fn status(
         last_success,
         last_attempt,
         age_secs: age,
-        rpo_compliant: age.is_some_and(|a| a <= rpo),
+        rpo_compliant,
+        compliant: rpo_compliant
+            && drill
+                .as_ref()
+                .is_none_or(|d| !d.overdue && d.within_rto != Some(false)),
         next_due,
         drill,
     }
@@ -188,7 +186,7 @@ mod tests {
     #[test]
     fn rpo_compliance() {
         let spec = sample();
-        let policy = &spec.backups["erp-files"]; // every 15m, rpo 15m, rto 1h, drill 7d
+        let policy = &spec.backups["erp-files"]; // every 10m, rpo 15m, rto 1h, drill 7d
         let now = t("2026-11-25T12:00:00Z");
         let empty = status("erp-files", policy, &[], now);
         assert!(!empty.rpo_compliant);
@@ -215,14 +213,14 @@ mod tests {
             },
         ];
         let s = status("erp-files", policy, &runs, now);
-        assert!(s.rpo_compliant, "dernière réussite il y a 10 min");
-        assert_eq!(s.age_secs, Some(600));
-        assert_eq!(s.next_due, t("2026-11-25T12:13:00Z"));
+        assert!(s.rpo_compliant, "données vieilles de 11 min");
+        assert_eq!(s.age_secs, Some(660), "âge compté depuis le début");
+        assert_eq!(s.next_due, t("2026-11-25T12:08:00Z"));
         let d = s.drill.as_ref().expect("exercice");
         assert_eq!(d.last_duration_secs, Some(2400));
         assert_eq!(d.within_rto, Some(true));
         assert!(!d.overdue);
-        assert!(s.compliant());
+        assert!(s.compliant);
 
         let later = status("erp-files", policy, &runs, t("2026-11-25T12:20:00Z"));
         assert!(!later.rpo_compliant, "30 min > RPO de 15 min");

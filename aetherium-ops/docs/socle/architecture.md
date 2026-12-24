@@ -71,11 +71,14 @@ stateDiagram-v2
   [*] --> Planifiée: aucune approbation
   EnAttente --> Planifiée: quorum atteint (quatre yeux)
   EnAttente --> Refusée: refus motivé
+  EnAttente --> Annulée: annulation ou délai d'approbation dépassé
+  Planifiée --> Annulée: annulation
   Planifiée --> EnCours: réservée par un worker
   EnCours --> Planifiée: verrou occupé (nouvel essai)
   EnCours --> Réussie: exécution + vérification OK
-  EnCours --> RetourArrière: échec puis compensation réussie
-  EnCours --> Échec: échec sans compensation possible
+  EnCours --> RetourArrière: échec ou interruption, puis compensation réussie
+  EnCours --> Échec: échec ou interruption sans compensation possible
+  EnCours --> Annulée: interruption avant la première étape
 ```
 
 1. **Planification** : la requête est résolue (release, release en place,
@@ -86,13 +89,18 @@ stateDiagram-v2
    maintenance, promotion — contournables par la procédure d'urgence, tracée).
 3. **Approbations** : nombre fixé par la politique de l'environnement ; le
    demandeur ne peut jamais approuver sa propre opération ; une approbation
-   porte sur l'empreinte exacte du plan.
+   porte sur l'empreinte exacte du plan. Une demande oubliée expire
+   (`approval_timeout`).
 4. **Exécution** : un worker réserve l'opération (bail renouvelé), revérifie
    l'intégrité du plan et les portes sensibles au temps, prend les verrous
-   puis joue les étapes.
+   puis joue les étapes. Toutes les 2 s, il renouvelle le bail et regarde si une
+   interruption est demandée ; l'étape est alors arrêtée avec tous ses processus.
 5. **Vérification** : sonde HTTP et indicateur SLO (PromQL) après le changement.
 6. **Compensation** : en cas d'échec, retour arrière automatique vers l'état
-   connu et sain ; en production, ouverture d'un incident lié.
+   connu et sain ; en production, ouverture d'un incident lié (sauf pour une
+   interruption demandée et compensée).
+7. **Clôture** : les étapes de nettoyage (levée des silences d'alerte, espace
+   d'exercice) sont jouées quelle que soit l'issue.
 
 ## Redondances éliminées
 
@@ -136,7 +144,10 @@ stateDiagram-v2
 - Réservation des opérations par `findOneAndUpdate` atomique (statut
   `queued` → `running`) : une opération n'est exécutée que par un seul worker.
 - Bail renouvelé pendant l'exécution ; à expiration (perte d'un réplica),
-  l'opération est marquée en échec, jamais rejouée silencieusement.
+  l'opération est marquée en échec, jamais rejouée silencieusement. Le réplica
+  qui perd son bail arrête ses processus et n'écrit plus rien.
+- Notifications en file dans MongoDB : n'importe quel réplica reprend les envois
+  en échec, dans l'ordre d'émission pour chaque canal.
 - Verrous à durée limitée (par service, cible, stack, politique) : pas de
   changements concurrents sur la même ressource.
 - Ordonnanceur actif sur un seul réplica (verrou `scheduler`).
@@ -163,6 +174,5 @@ stateDiagram-v2
   analyse Checkov reste non bloquante jusqu'au traitement des premiers écarts.
 - L'exercice DocumentDB contrôle la connectivité du clone, pas encore une
   requête applicative.
-- L'agent eBPF Shinra (privilèges noyau) reste à empaqueter en service système.
 - Agents d'exécution déportés (sites sans accès entrant) : non nécessaires à
   l'échelle ETI, prévus si le besoin apparaît.

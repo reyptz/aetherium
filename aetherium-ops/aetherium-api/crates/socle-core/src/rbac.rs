@@ -183,3 +183,89 @@ pub fn effective_bindings<'a>(
         .filter(|b| principal.teams.contains(&b.team))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// L'équipe `erp` livre `erp-app` en dev, `chefs` administre dev
+    /// seulement, `platform` administre tout.
+    fn spec() -> Spec {
+        let mut spec = crate::spec::tests::sample();
+        spec.access = serde_json::from_value(serde_json::json!([
+            {"team": "erp", "role": "deployer", "environments": ["dev"], "services": ["erp-app"]},
+            {"team": "chefs", "role": "admin", "environments": ["dev"]},
+            {"team": "platform", "role": "admin"},
+        ]))
+        .unwrap();
+        spec
+    }
+
+    fn member(team: &str) -> Principal {
+        Principal {
+            id: "a@example.org".into(),
+            display_name: "a".into(),
+            kind: PrincipalKind::User,
+            teams: BTreeSet::from([team.to_string()]),
+        }
+    }
+
+    #[test]
+    fn a_binding_stops_at_its_environments_and_services() {
+        let spec = spec();
+        let can = |env, service| {
+            is_allowed(
+                &spec,
+                &member("erp"),
+                Permission::Deploy,
+                Some(env),
+                Some(service),
+            )
+        };
+        assert!(can("dev", "erp-app"));
+        assert!(!can("prod", "erp-app"));
+        assert!(!can("dev", "autre"));
+        assert!(!is_allowed(
+            &spec,
+            &member("erp"),
+            Permission::Approve,
+            Some("dev"),
+            None
+        ));
+        assert!(!is_allowed(
+            &spec,
+            &member("inconnue"),
+            Permission::Read,
+            None,
+            None
+        ));
+    }
+
+    #[test]
+    fn a_scoped_admin_does_not_administer_the_platform() {
+        let spec = spec();
+        let admin = |team| is_allowed(&spec, &member(team), Permission::Admin, None, None);
+        assert!(admin("platform"));
+        assert!(!admin("chefs"));
+        assert!(is_allowed(
+            &spec,
+            &member("chefs"),
+            Permission::Deploy,
+            Some("dev"),
+            None
+        ));
+    }
+
+    #[test]
+    fn only_admins_hold_every_permission() {
+        for role in Role::ALL {
+            assert_eq!(role.grants(Permission::Admin), role == Role::Admin);
+            assert!(role.grants(Permission::Read));
+            if role != Role::Approver && role != Role::Admin {
+                assert!(!role.grants(Permission::Approve), "{role:?}");
+            }
+        }
+    }
+}

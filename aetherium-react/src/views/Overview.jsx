@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, asArray, fmtRelative } from '../api'
+import { approvalText, opEnvironment, opKind, opSubject } from '../operations'
 import Icon from '../components/Icon'
 import {
   ConfirmDialog,
@@ -252,8 +253,6 @@ export default function Overview({ token, onNavigate, onNewSocleOp, onInspectOp 
           ) : (
             <div>
               {summary.awaiting.map((op) => {
-                const action = op.request?.action || {}
-                const subject = action.service || action.subject || op.id
                 return (
                   <Row
                     key={op.id}
@@ -284,15 +283,15 @@ export default function Overview({ token, onNavigate, onNewSocleOp, onInspectOp 
                     }
                   >
                     <div className="flex flex-wrap items-center gap-2 text-[13.5px]">
-                      <span className="text-ink-2">{action.kind || 'opération'}</span>
+                      <span className="text-ink-2">{opKind(op)}</span>
                       <span className="text-ink-3" aria-hidden="true">
                         ·
                       </span>
-                      <strong className="font-semibold text-ink">{subject}</strong>
-                      <span className="tag">{op.request?.environment || '—'}</span>
+                      <strong className="font-semibold text-ink">{opSubject(op)}</strong>
+                      <span className="tag">{opEnvironment(op)}</span>
                     </div>
                     <p className="text-[12.5px] text-ink-2">
-                      Par {op.requested_by} · {asArray(op.approvals).length}/{op.required_approvals || 0} approbations
+                      Par {op.requested_by} · {approvalText(op)}
                       {op.request?.reason ? ` · « ${op.request.reason} »` : ''}
                     </p>
                   </Row>
@@ -318,14 +317,13 @@ export default function Overview({ token, onNavigate, onNewSocleOp, onInspectOp 
             ) : (
               <div>
                 {summary.running.slice(0, 5).map((op) => {
-                  const action = op.request?.action || {}
                   return (
                     <Row key={op.id} aside={<StatusBadge status={op.status} />}>
                       <strong className="truncate text-[13.5px] font-semibold text-ink">
-                        {action.kind || 'opération'} · {action.service || action.subject || op.id}
+                        {opKind(op)} · {opSubject(op)}
                       </strong>
                       <p className="mono truncate text-[12px] text-ink-2">
-                        {op.request?.environment || '—'} · {fmtRelative(op.created_at)}
+                        {opEnvironment(op)} · {fmtRelative(op.created_at)}
                       </p>
                     </Row>
                   )

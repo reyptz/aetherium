@@ -293,7 +293,8 @@ impl Engine {
         }
         let prod_changes: Vec<&Operation> = ops
             .iter()
-            .filter(|o| is_prod(o) && mutating(o) && o.status != OpStatus::Rejected)
+            // Une demande annulée, expirée ou encore en attente n'a rien changé.
+            .filter(|o| is_prod(o) && mutating(o) && o.started_at.is_some())
             .collect();
         let prod_approved = prod_changes
             .iter()
@@ -367,7 +368,7 @@ impl Engine {
             .iter()
             .filter(|t| t.expires_at.is_none())
             .count();
-        let backups_ok = backups.iter().filter(|b| b.compliant()).count();
+        let backups_ok = backups.iter().filter(|b| b.compliant).count();
         let status = |ok: bool| if ok { "conforme" } else { "à traiter" }.to_string();
 
         let controls = vec![
@@ -544,7 +545,7 @@ impl ComplianceReport {
                 b.rpo_secs,
                 b.last_success.map_or("jamais".into(), |t| format_ts(&t)),
                 drill,
-                if b.compliant() {
+                if b.compliant {
                     "conforme"
                 } else {
                     "**à traiter**"

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, asArray, fmtDate, fmtRelative } from '../api'
 import Icon from '../components/Icon'
 import {
+  ConfirmDialog,
   EmptyState,
   ErrorBanner,
   Field,
@@ -49,6 +50,7 @@ function ShinraDashboard({ token }) {
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
   const [hpForm, setHpForm] = useState(null)
+  const [toRemove, setToRemove] = useState(null)
   const [busy, setBusy] = useState(false)
 
   const load = useCallback(() => {
@@ -80,12 +82,13 @@ function ShinraDashboard({ token }) {
     setError('')
     setMessage('')
     try {
-      await api('/v1/shinra/honeypots', {
+      const created = await api('/v1/shinra/honeypots', {
         method: 'POST',
         body: { type: hpForm.type, endpoint: hpForm.endpoint, container_id: hpForm.container_id?.trim() || undefined },
         token,
       })
-      setMessage(`Honeypot ${hpForm.type} déployé sur ${hpForm.endpoint}.`)
+      // L'API dit si un conteneur a démarré ou si le leurre est seulement déclaré.
+      setMessage(`${created.message} (n° ${created.id})`)
       setHpForm(null)
       load()
     } catch (err) {
@@ -100,13 +103,14 @@ function ShinraDashboard({ token }) {
     setError('')
     setMessage('')
     try {
-      await api(`/v1/shinra/honeypots/${hp.id}`, { method: 'DELETE', token })
-      setMessage(`Honeypot #${hp.id} supprimé.`)
+      const removed = await api(`/v1/shinra/honeypots/${hp.id}`, { method: 'DELETE', token })
+      setMessage(`${removed.message} (n° ${hp.id})`)
       load()
     } catch (err) {
       setError(err.message)
     } finally {
       setBusy(false)
+      setToRemove(null)
     }
   }
 
@@ -117,7 +121,7 @@ function ShinraDashboard({ token }) {
       <ErrorBanner error={error} onRetry={load} />
       <SuccessBanner message={message} onDismiss={() => setMessage('')} />
       {hpForm ? (
-        <Surface title="Déployer un honeypot" subtitle="Provisionne un leurre SSH, SMB, HTTP ou personnalisé">
+        <Surface title="Déployer un honeypot" subtitle="Démarre un conteneur si l’API y est autorisée ; sinon, déclare un leurre géré ailleurs">
           <form className="grid gap-4" onSubmit={createHoneypot}>
             <div className="grid gap-4 sm:grid-cols-3">
               <Field label="Type">
@@ -131,7 +135,7 @@ function ShinraDashboard({ token }) {
               <Field label="Endpoint">
                 <input className="mono" value={hpForm.endpoint} onChange={(e) => setHpForm({ ...hpForm, endpoint: e.target.value })} placeholder="0.0.0.0:2222" required />
               </Field>
-              <Field label="Container ID (optionnel)">
+              <Field label="Conteneur existant (optionnel)">
                 <input className="mono" value={hpForm.container_id} onChange={(e) => setHpForm({ ...hpForm, container_id: e.target.value })} />
               </Field>
             </div>
@@ -148,8 +152,8 @@ function ShinraDashboard({ token }) {
         <StatCard label="Artefacts récupérés" value={stats?.total_artifacts} hint="clés, credentials, secrets" />
         <StatCard
           label="Dernière activité"
-          value={stats?.timestamp ? fmtRelative(stats.timestamp) : '—'}
-          hint="sonde Shinra"
+          value={stats?.last_event_at ? fmtRelative(stats.last_event_at) : '—'}
+          hint={stats && !stats.last_event_at ? 'aucun événement reçu' : 'dernier événement reçu'}
         />
       </div>
 
@@ -214,7 +218,7 @@ function ShinraDashboard({ token }) {
                   </div>
                   <div className="flex items-center gap-2">
                     <StatusBadge status={hp.status} />
-                    <button type="button" className="btn btn-sm btn-danger" disabled={busy} onClick={() => removeHoneypot(hp)}>
+                    <button type="button" className="btn btn-sm btn-danger" disabled={busy} onClick={() => setToRemove(hp)}>
                       Supprimer
                     </button>
                   </div>
@@ -224,6 +228,17 @@ function ShinraDashboard({ token }) {
           ) : null}
         </Surface>
       </div>
+
+      <ConfirmDialog
+        open={Boolean(toRemove)}
+        title={`Supprimer le leurre ${toRemove?.type || ''} n° ${toRemove?.id || ''} ?`}
+        description="Son conteneur est supprimé s’il a été créé par Shinra. Les événements déjà reçus sont conservés."
+        confirmLabel="Supprimer"
+        tone="danger"
+        busy={busy}
+        onConfirm={() => removeHoneypot(toRemove)}
+        onCancel={() => setToRemove(null)}
+      />
     </div>
   )
 }
@@ -323,8 +338,8 @@ function ShinraFeed({ token }) {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <SearchInput value={query} onChange={setQuery} placeholder="Processus, cible, honeypot…" />
-          <button type="button" className="btn btn-primary" onClick={() => setEvForm({ pid: '4242', uid: '0', comm: 'sshd', syscall: 'execve', target: '/bin/sh', syscall_type: '1', honeypot_id: '' })}>
-            Simuler événement
+          <button type="button" className="btn btn-primary" onClick={() => setEvForm({ pid: '', uid: '', comm: '', syscall: '', target: '', syscall_type: '0', honeypot_id: '' })}>
+            Saisir un événement
           </button>
           <button type="button" className="btn" onClick={() => setPaused((p) => !p)}>
             {paused ? 'Reprendre' : 'Pause'}
@@ -339,7 +354,7 @@ function ShinraFeed({ token }) {
       <SuccessBanner message={message} onDismiss={() => setMessage('')} />
 
       {evForm ? (
-        <Surface title="Enregistrer un événement eBPF (/events)">
+        <Surface title="Enregistrer un événement (/events)" subtitle="Il rejoint le journal comme un événement de l’agent">
           <form className="grid gap-4" onSubmit={ingestEvent}>
             <div className="grid gap-3 sm:grid-cols-3 lg:grid-cols-4">
               <Field label="PID"><input className="mono" type="number" value={evForm.pid} onChange={(e) => setEvForm({ ...evForm, pid: e.target.value })} required /></Field>
