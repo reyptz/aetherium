@@ -74,7 +74,8 @@ Encapsulate(PK) → (A, K_final)
 ```
 Decapsulate(SK, PK, A) → K_final | ⊥
 
-1. Check field lengths and C                        else ⊥  [corruption]
+1. Check the exact length of SK, PK and every field
+   of A, then C                                     else ⊥  [corruption]
 2. SS_pq = ML-KEM.Dec(sk_mlkem, C_kyber)                    [implicit rejection]
    SS_x  = sk_x25519 · C_x25519                     else ⊥  [invalid point]
 3. S' = E(PK, ε) ;  S' = S_final ?                  else ⊥  [context mismatch]
@@ -133,6 +134,7 @@ aetherium-crypto/
 ├── kem_stub.py         # INSECURE stub, tests only (AETHERIUM_ALLOW_STUB=1)
 ├── attacks/
 │   └── break_key.py    # Adversarial break harness
+├── research/           # EqSD hardness study, separate from the KEM
 ├── tests/
 │   └── test_aetherium.py  # Correctness, rejection, and primitive tests
 ├── requirements.txt

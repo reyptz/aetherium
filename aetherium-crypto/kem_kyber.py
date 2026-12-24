@@ -35,6 +35,12 @@ _encaps = _first("encaps", "encrypt", "encapsulate")
 _decaps = _first("decaps", "decrypt", "decapsulate")
 
 
+# Fixed sizes of ML-KEM-1024 (FIPS 203, table 3).
+PK_BYTES = 1568
+SK_BYTES = 3168
+CT_BYTES = 1568
+
+
 def keygen() -> Tuple[bytes, bytes]:
     pk, sk = _keygen()
     return bytes(pk), bytes(sk)

@@ -8,7 +8,7 @@ python attacks/break_key.py
 ```
 
 All attacks use only data an adversary legitimately sees — the public key `pk`
-and the transmitted artifact `A = (C_kyber, S_final, Σ, C, ε)` — unless a step
+and the transmitted artifact `A = (C_kyber, C_x25519, S_final, Σ, C, ε)` — unless a step
 is explicitly labelled as using a secret. The harness exits non-zero if any key
 break succeeds.
 
@@ -22,9 +22,10 @@ break succeeds.
 | 4 | Outsider can encapsulate to `pk` | Reclassified: not a break | Documented as a limit (no sender authentication) |
 | 5 | Artifact tamper detection | — (holds) | Strengthened: keyed `Σ` replaces unkeyed binding |
 
-The default configuration ships the stub whenever `pqcrypto` is not installed
-(`kem.py` falls back silently). In that configuration the key offers **no
-confidentiality at all**.
+In v1, the default configuration used the stub whenever `pqcrypto` was not
+installed (`kem.py` fell back silently), and the key then offered **no
+confidentiality at all**. v2 refuses to start instead; the findings below
+describe v1.
 
 ---
 

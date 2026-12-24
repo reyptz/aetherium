@@ -42,11 +42,13 @@ from cryptography.hazmat.primitives import serialization
 try:
     from .utils import H512, hkdf, compare_digest
     from .automaton import E
-    from .kem import enc as kem_enc, dec as kem_dec, keygen as kem_keygen
+    from .kem import (enc as kem_enc, dec as kem_dec, keygen as kem_keygen,
+                      PK_BYTES, SK_BYTES, CT_BYTES)
 except ImportError:
     from utils import H512, hkdf, compare_digest
     from automaton import E
-    from kem import enc as kem_enc, dec as kem_dec, keygen as kem_keygen
+    from kem import (enc as kem_enc, dec as kem_dec, keygen as kem_keygen,
+                     PK_BYTES, SK_BYTES, CT_BYTES)
 
 
 # -- Constants ----------------------------------------------------------------
@@ -84,9 +86,9 @@ class KeyPair:
 
 # -- Helpers ------------------------------------------------------------------
 
-def _split(key: bytes) -> Tuple[bytes, bytes]:
+def _split(key: bytes, kem_bytes: int) -> Tuple[bytes, bytes]:
     """Split a hybrid key into (ML-KEM part, X25519 part)."""
-    if len(key) <= X25519_BYTES:
+    if len(key) != kem_bytes + X25519_BYTES:
         raise ValueError("Malformed hybrid key")
     return key[:-X25519_BYTES], key[-X25519_BYTES:]
 
@@ -151,7 +153,7 @@ def encapsulate(pk_rec: bytes) -> Tuple[Artifact, bytes]:
         5. (K_final, K_conf) = HKDF(SS_mlkem || SS_x25519, salt=H(PK_rec), info || th)
         6. Sigma = HMAC(K_conf, th) ; C = H(artifact fields)[:32]
     """
-    pk_pq, pk_x = _split(pk_rec)
+    pk_pq, pk_x = _split(pk_rec, PK_BYTES)
 
     epsilon = os.urandom(KEY_BYTES)
     S_final = E(pk_rec, epsilon)
@@ -179,7 +181,7 @@ def decapsulate(sk_rec: bytes, pk_rec: bytes, artifact: Artifact) -> bytes:
     """Decapsulate(SK_rec, PK_rec, A) -> K_final.
 
     Verification order:
-        1. Corruption check C
+        1. Exact key and field lengths, corruption check C
         2. ML-KEM and X25519 decapsulation
         3. Automaton state match
         4. Key derivation
@@ -188,8 +190,13 @@ def decapsulate(sk_rec: bytes, pk_rec: bytes, artifact: Artifact) -> bytes:
     Raises:
         ValueError: if any verification step fails.
     """
-    if (len(artifact.C_x25519) != X25519_BYTES
+    sk_pq, sk_x = _split(sk_rec, SK_BYTES)
+    _split(pk_rec, PK_BYTES)
+    if (len(artifact.C_kyber) != CT_BYTES
+            or len(artifact.C_x25519) != X25519_BYTES
             or len(artifact.S_final) != KEY_BYTES
+            or len(artifact.Sigma) != KEY_BYTES
+            or len(artifact.C) != TAG_BYTES
             or len(artifact.epsilon) != KEY_BYTES):
         raise ValueError("Artifact integrity check failed (malformed field)")
 
@@ -200,7 +207,6 @@ def decapsulate(sk_rec: bytes, pk_rec: bytes, artifact: Artifact) -> bytes:
         raise ValueError("Artifact integrity check failed (tag mismatch)")
 
     # Step 2: both decapsulations
-    sk_pq, sk_x = _split(sk_rec)
     ss_pq = kem_dec(sk_pq, artifact.C_kyber)
     try:
         ss_x = X25519PrivateKey.from_private_bytes(sk_x).exchange(

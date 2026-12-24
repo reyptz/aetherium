@@ -15,6 +15,11 @@ except Exception:
     from utils import H256, xor_bytes
 
 
+PK_BYTES = 32
+SK_BYTES = 32
+CT_BYTES = 64
+
+
 def _variable_length_mask(pk: bytes, length: int) -> bytes:
     """SHAKE-256 based mask of arbitrary length, derived from pk."""
     return hashlib.shake_256(pk + b"kem-mask").digest(length)
