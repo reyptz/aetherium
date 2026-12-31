@@ -23,6 +23,9 @@ sha2 = "0.10"
 hex = "0.4"
 thiserror = "2"
 regex = "1"
+base64 = "0.22"
+# Chiffrement des entrées de stack (AES-256-GCM, HKDF) : déjà présent via rustls.
+ring = "0.17"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
 anyhow = "1"

@@ -13,7 +13,11 @@
 #   /etc/socle/restic.password  mot de passe du dépôt
 #   /etc/socle/restic.env       identifiants du stockage (AWS_ACCESS_KEY_ID=…, ou
 #                               OS_* pour Swift/OVHcloud, AZURE_* pour Azure Blob…)
-- name: "restic {{ socle_restic_action }} — {{ socle_policy }} ({{ socle_environment }})"
+#
+# Le nom du play est évalué dès l'analyse, avant les vérifications : sans
+# default(), ansible-core ≥ 2.19 refuse le playbook (y compris --syntax-check)
+# quand socle ne l'a pas lancé.
+- name: "restic {{ socle_restic_action | default('?') }} — {{ socle_policy | default('?') }} ({{ socle_environment | default('?') }})"
   hosts: all
   become: true
   vars:

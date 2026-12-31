@@ -6,9 +6,11 @@ API externes :
 
 - `socle` (crate `crates/socle` + `crates/socle-core`) : plan de contrôle
   Kubernetes/RHEL — déploiements avec approbations, audit chaîné, releases,
-  incidents, sauvegardes, maintenance, conformité, jetons PAT. La spec vit
-  dans `socle.yaml` ; les workers d'exécution et l'ordonnanceur tournent dans
-  le même processus.
+  incidents, sauvegardes, maintenance, conformité, jetons PAT, variables et
+  identifiants des stacks Terraform saisis dans la console et chiffrés en
+  AES-256-GCM (clé `AETHERIUM_SOCLE_SECRETS_KEY`). La spec vit dans
+  `socle.yaml` ; les workers d'exécution et l'ordonnanceur tournent dans le
+  même processus.
 - `shinra` (module `src/shinra`) : moteur de défense — honeypots SMB/SSH/HTTP
   provisionnés via Docker/Podman, ingestion d'événements eBPF, artefacts,
   moteur RAG par similarité cosinus, WebSocket de diffusion.
@@ -51,7 +53,10 @@ L'API refuse de démarrer, en disant quoi corriger, si :
   valeur d'exemple (`openssl rand -hex 32` en produit un bon) ;
 - le compte d'exemple `admin` / `admin` est présent alors que l'API écoute sur
   le réseau ;
-- une variable ou une ligne du fichier `.env` est illisible.
+- une variable ou une ligne du fichier `.env` est illisible ;
+- la clé du coffre socle (`AETHERIUM_SOCLE_SECRETS_KEY`, ou le fichier de
+  `AETHERIUM_SOCLE_SECRETS_KEY_FILE`) ne fait pas 32 octets, est triviale, ou
+  les deux variables sont définies à la fois.
 
 `AETHERIUM_DEV_INSECURE=true` est réservé au poste de développement : il tolère
 le compte d'exemple et, sans secret, en tire un au hasard à chaque démarrage

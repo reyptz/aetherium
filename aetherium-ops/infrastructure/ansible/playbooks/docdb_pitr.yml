@@ -11,7 +11,11 @@
 #           contrôle de connectivité, puis suppression garantie. socle mesure
 #           la durée et la compare au RTO.
 # La rétention quotidienne (35 j) reste assurée par AWS Backup (Terraform).
-- name: "DocumentDB {{ socle_docdb_action }} ({{ cluster_id }})"
+#
+# Le nom du play est évalué dès l'analyse, avant les vérifications : sans
+# default(), ansible-core ≥ 2.19 refuse le playbook (y compris --syntax-check)
+# quand socle ne l'a pas lancé.
+- name: "DocumentDB {{ socle_docdb_action | default('?') }} ({{ cluster_id }})"
   hosts: localhost
   connection: local
   gather_facts: false

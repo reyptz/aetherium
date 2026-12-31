@@ -25,6 +25,10 @@ static VERSION: LazyLock<Regex> =
 static GIT_SHA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-f0-9]{7,64}$").expect("regex"));
 static BATCH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([1-9][0-9]{0,3}|([1-9][0-9]?|100)%)$").expect("regex"));
+static TF_VARIABLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z_][a-z0-9_]{0,63}$").expect("regex"));
+static ENV_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9_]{0,127}$").expect("regex"));
 
 /// Nom d'objet socle (environnement, service, cible…) : étiquette DNS.
 pub fn is_valid_name(s: &str) -> bool {
@@ -90,8 +94,10 @@ pub fn is_http_url(s: &str) -> bool {
     (s.starts_with("https://") || s.starts_with("http://")) && !s.contains(char::is_whitespace)
 }
 
-/// Préfixes de références de secrets acceptés. socle ne stocke jamais de
-/// secret : il les résout au moment de l'exécution.
+/// Préfixes des références de secrets externes acceptées dans la
+/// spécification : socle les résout au moment de l'exécution, sans les
+/// conserver. Les entrées de stack saisies dans la console sont, elles,
+/// conservées chiffrées (voir [`STACK_INPUT_PREFIX`]).
 pub const SECRET_PREFIXES: [&str; 6] =
     ["env:", "file:", "vault:", "aws-sm:", "azure-kv:", "gcp-sm:"];
 
@@ -99,6 +105,55 @@ pub fn is_secret_ref(s: &str) -> bool {
     SECRET_PREFIXES
         .iter()
         .any(|p| s.starts_with(p) && s.len() > p.len())
+}
+
+/// Variable Terraform déclarée comme entrée de stack (transmise par
+/// `TF_VAR_<nom>`).
+pub fn is_valid_tf_variable(s: &str) -> bool {
+    TF_VARIABLE.is_match(s)
+}
+
+/// Préfixes des identifiants (fournisseur ou backend d'état) acceptés comme
+/// entrées de stack. Les variables de socle et de Terraform lui-même
+/// (`SOCLE_`, `TF_`) n'en font pas partie.
+pub const CREDENTIAL_PREFIXES: [&str; 8] = [
+    "AWS_",
+    "ARM_",
+    "AZURE_",
+    "GOOGLE_",
+    "CLOUDSDK_",
+    "OVH_",
+    "SCW_",
+    "OS_",
+];
+
+/// Variable d'environnement d'identifiant déclarée comme entrée de stack.
+pub fn is_valid_credential_env(s: &str) -> bool {
+    ENV_NAME.is_match(s)
+        && CREDENTIAL_PREFIXES
+            .iter()
+            .any(|p| s.len() > p.len() && s.starts_with(p))
+}
+
+/// Préfixe des références vers les entrées de stack conservées par socle.
+/// Seul le planificateur en produit : ce préfixe ne figure pas dans
+/// [`SECRET_PREFIXES`], la spécification ne peut donc pas y faire référence.
+pub const STACK_INPUT_PREFIX: &str = "socle:";
+
+/// `socle:<stack>/<environnement>/<nom>`.
+pub fn stack_input_ref(stack: &str, env: &str, name: &str) -> String {
+    format!("{STACK_INPUT_PREFIX}{stack}/{env}/{name}")
+}
+
+/// Décompose une référence d'entrée de stack en (stack, environnement, nom).
+pub fn parse_stack_input_ref(reference: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = reference.strip_prefix(STACK_INPUT_PREFIX)?.split('/');
+    let (stack, env, name) = (parts.next()?, parts.next()?, parts.next()?);
+    let valid = parts.next().is_none()
+        && is_valid_name(stack)
+        && is_valid_name(env)
+        && (is_valid_tf_variable(name) || is_valid_credential_env(name));
+    valid.then_some((stack, env, name))
 }
 
 /// Remplace les gabarits `{env}` et `{service}`.
@@ -160,5 +215,36 @@ mod tests {
         ));
         assert!(!is_valid_kube_context("--kubeconfig=/tmp/x"));
         assert_eq!(expand("{service}-{env}", "prod", "erp"), "erp-prod");
+    }
+
+    #[test]
+    fn stack_inputs() {
+        assert!(is_valid_tf_variable("subscription_id"));
+        assert!(is_valid_tf_variable("_x1"));
+        assert!(!is_valid_tf_variable("Subscription"));
+        assert!(!is_valid_tf_variable("a-b"));
+        assert!(!is_valid_tf_variable("1a"));
+        assert!(is_valid_credential_env("ARM_CLIENT_SECRET"));
+        assert!(is_valid_credential_env("GOOGLE_CREDENTIALS"));
+        // socle, Terraform et le système ne se règlent pas par ce biais.
+        assert!(!is_valid_credential_env("SOCLE_SECRETS_KEY"));
+        assert!(!is_valid_credential_env("TF_VAR_x"));
+        assert!(!is_valid_credential_env("PATH"));
+        assert!(!is_valid_credential_env("AWS_"));
+        assert!(!is_valid_credential_env("aws_access_key_id"));
+        assert!(!is_secret_ref(&stack_input_ref("core", "dev", "x")));
+        assert_eq!(
+            parse_stack_input_ref(&stack_input_ref("azure-dr", "prod", "ARM_CLIENT_ID")),
+            Some(("azure-dr", "prod", "ARM_CLIENT_ID"))
+        );
+        assert_eq!(
+            parse_stack_input_ref("socle:core/dev/subscription_id"),
+            Some(("core", "dev", "subscription_id"))
+        );
+        assert_eq!(parse_stack_input_ref("socle:core/dev"), None);
+        assert_eq!(parse_stack_input_ref("socle:core/dev/x/y"), None);
+        assert_eq!(parse_stack_input_ref("socle:../dev/x"), None);
+        assert_eq!(parse_stack_input_ref("socle:core/dev/PATH"), None);
+        assert_eq!(parse_stack_input_ref("env:core/dev/x"), None);
     }
 }

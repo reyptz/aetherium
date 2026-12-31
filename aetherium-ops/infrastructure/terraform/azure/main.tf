@@ -64,6 +64,34 @@ resource "azurerm_subnet_network_security_group_association" "vms" {
   network_security_group_id = azurerm_network_security_group.vms.id
 }
 
+# Sous-réseau des nœuds AKS : depuis Internet, seule l'entrée HTTP(S) de
+# l'Ingress Controller (Service LoadBalancer) passe ; la règle par défaut
+# DenyAllInBound refuse le reste. Les règles par défaut couvrent le trafic
+# interne (nœuds, pods Azure CNI) et les sondes du load balancer.
+resource "azurerm_network_security_group" "aks" {
+  name                = "nsg-${local.name}-aks"
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+  tags                = local.tags
+
+  security_rule {
+    name                       = "allow-ingress-http-https"
+    priority                   = 100
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_ranges    = ["80", "443"]
+    source_address_prefix      = "Internet"
+    destination_address_prefix = "*"
+  }
+}
+
+resource "azurerm_subnet_network_security_group_association" "aks" {
+  subnet_id                 = azurerm_subnet.aks.id
+  network_security_group_id = azurerm_network_security_group.aks.id
+}
+
 resource "azurerm_log_analytics_workspace" "main" {
   name                = "log-${local.name}"
   location            = azurerm_resource_group.main.location
@@ -82,20 +110,55 @@ resource "azurerm_kubernetes_cluster" "main" {
   workload_identity_enabled = true
   azure_policy_enabled      = true
   sku_tier                  = var.environment == "prod" ? "Standard" : "Free"
+  # Correctifs de Kubernetes et images de nœuds appliqués automatiquement,
+  # dans les fenêtres de maintenance ci-dessous (comme la zone Scaleway).
+  automatic_upgrade_channel = "patch"
+  node_os_upgrade_channel   = "NodeImage"
   tags                      = local.tags
+
+  # API publique, car socle la joint par le contexte aks-aetherium-prod, mais
+  # filtrée : seules les plages déclarées l'atteignent. AKS autorise aussi de
+  # lui-même l'IP sortante du cluster (nœuds, Argo CD).
+  api_server_access_profile {
+    authorized_ip_ranges = var.api_authorized_cidrs
+  }
 
   default_node_pool {
     name                         = "system"
+    temporary_name_for_rotation  = "systemtmp"
     node_count                   = var.aks_node_count
     vm_size                      = var.aks_node_size
     vnet_subnet_id               = azurerm_subnet.aks.id
     only_critical_addons_enabled = false
     max_pods                     = 50
     os_disk_type                 = "Ephemeral"
+    # Chiffre à l'hôte le disque OS éphémère, les caches et les disques
+    # temporaires. Prérequis : fonctionnalité EncryptionAtHost enregistrée sur
+    # l'abonnement, comme pour les VMs RHEL. Changer ces réglages fait tourner
+    # le pool via temporary_name_for_rotation, sans recréer le cluster.
+    host_encryption_enabled = true
 
     upgrade_settings {
       max_surge = "33%"
     }
+  }
+
+  maintenance_window_auto_upgrade {
+    frequency   = "Weekly"
+    interval    = 1
+    day_of_week = "Sunday"
+    start_time  = "03:00"
+    utc_offset  = "+00:00"
+    duration    = 4
+  }
+
+  maintenance_window_node_os {
+    frequency   = "Weekly"
+    interval    = 1
+    day_of_week = "Sunday"
+    start_time  = "03:00"
+    utc_offset  = "+00:00"
+    duration    = 4
   }
 
   identity {

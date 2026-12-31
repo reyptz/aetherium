@@ -46,6 +46,7 @@ fn ctx<'a>(
         current,
         infra_plan_summary: None,
         snapshot: None,
+        stack_inputs: &[],
     }
 }
 
@@ -269,6 +270,61 @@ fn infra_apply_replays_the_approved_plan() {
     assert!(
         plan(&ctx(&spec, &dev, None, None)).is_err(),
         "stack non déclarée en dev"
+    );
+}
+
+/// Les entrées conservées par socle passent par référence : identifiants à
+/// chaque appel de Terraform, variables au seul calcul du plan.
+#[test]
+fn stored_stack_inputs_reach_terraform_by_reference() {
+    use crate::operation::EnvValue;
+    use crate::spec::StackInput;
+
+    let mut spec = sample();
+    let stack = spec.stacks.get_mut("aws-core").expect("stack");
+    stack
+        .variables
+        .insert("allowed_ssh_cidr".into(), StackInput::default());
+    stack
+        .credentials
+        .insert("AWS_SECRET_ACCESS_KEY".into(), StackInput::default());
+    let req = request(
+        "prod",
+        Action::InfraApply {
+            stack: "aws-core".into(),
+            plan_operation: "op-0".into(),
+        },
+    );
+    // `ancienne` n'est plus déclarée : elle n'est pas transmise.
+    let stored = [
+        "allowed_ssh_cidr".to_string(),
+        "AWS_SECRET_ACCESS_KEY".to_string(),
+        "ancienne".to_string(),
+    ];
+    let mut c = ctx(&spec, &req, None, None);
+    c.infra_plan_summary = Some("abc123");
+    c.stack_inputs = &stored;
+    let p = plan(&c).expect("plan");
+    let env_of = |i: usize| match &p.steps[i].action {
+        StepAction::Exec(e) => e.env.clone(),
+        other => panic!("étape {i} : {other:?}"),
+    };
+    let secret = |s: &str| EnvValue::Secret { secret: s.into() };
+    let credential = (
+        "AWS_SECRET_ACCESS_KEY".to_string(),
+        secret("socle:aws-core/prod/AWS_SECRET_ACCESS_KEY"),
+    );
+    let variable = (
+        "TF_VAR_allowed_ssh_cidr".to_string(),
+        secret("socle:aws-core/prod/allowed_ssh_cidr"),
+    );
+    assert_eq!(env_of(0), BTreeMap::from([credential.clone()]));
+    assert_eq!(env_of(1), BTreeMap::from([credential.clone(), variable]));
+    assert_eq!(env_of(3), BTreeMap::from([credential]));
+    // Le journal et l'empreinte ne portent que des références.
+    let described = p.steps[1].action.describe();
+    assert!(
+        described.contains("TF_VAR_allowed_ssh_cidr=<secret:socle:aws-core/prod/allowed_ssh_cidr>")
     );
 }
 

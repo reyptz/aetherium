@@ -3,4 +3,17 @@
 framework:
   - terraform
 compact: true
-skip-check: []
+
+skip-check:
+  # --- Accès au plan de contrôle ----------------------------------------------
+  - CKV_AZURE_6    # Plages autorisées appliquées (api_server_access_profile) depuis la variable obligatoire api_authorized_cidrs : sans valeur hors plan, Checkov ne peut pas l'évaluer
+  - CKV_AZURE_115  # Cluster privé : l'API reste joignable par socle (contexte aks-aetherium-prod), filtrée par plages ; private_cluster_enabled recrée le cluster et impose un runner socle dans le VNet (VPN, Bastion)
+  - CKV_AZURE_141  # Comptes locaux : les désactiver exige l'intégration Entra ID (groupe d'administrateurs) et un contexte kubelogin pour socle
+  # --- Coûts de la zone de reprise --------------------------------------------
+  - CKV_AZURE_170  # SLA payant : sku_tier Standard en prod, Free hors prod (condition sur var.environment non évaluable par Checkov)
+  - CKV_AZURE_232  # Pool système partagé avec l'ERP : ajouter un pool utilisateur (azurerm_kubernetes_cluster_node_pool), puis only_critical_addons_enabled = true
+  # --- Chiffrement et secrets -------------------------------------------------
+  - CKV_AZURE_117  # Disques chiffrés par la plateforme et à l'hôte (host_encryption_enabled) ; clé client = Key Vault + disk_encryption_set_id si la politique l'exige
+  - CKV_AZURE_172  # Pilote CSI Key Vault non utilisé : les secrets passent par External Secrets Operator (gitops/cluster/secrets)
+  # --- Exposition voulue ------------------------------------------------------
+  - CKV_AZURE_160  # Port 80 ouvert vers l'Ingress Controller pour la redirection HTTP -> HTTPS (comme CKV_AWS_260)

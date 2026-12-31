@@ -37,6 +37,7 @@ import {
   faTerminal,
   faTriangleExclamation,
   faUserShield,
+  faVault,
   faWrench,
 } from '@fortawesome/free-solid-svg-icons'
 
@@ -63,6 +64,7 @@ const ICONS = {
   maintenance: faWrench,
   compliance: faScaleBalanced,
   tokens: faKey,
+  inputs: faVault,
   governance: faUserShield,
   feed: faTerminal,
   nodes: faNetworkWired,

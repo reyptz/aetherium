@@ -3,6 +3,7 @@
 
 mod backups;
 mod incidents;
+mod inputs;
 mod maintenance;
 mod notifications;
 mod operations;
@@ -27,8 +28,10 @@ use crate::executor::StepRunner;
 use crate::model::ApiToken;
 use crate::notify::Notifier;
 use crate::store::Store;
+use crate::vault::{Cipher, Vault};
 
 pub use incidents::IncidentPatch;
+pub use inputs::{InputState, OrphanInput, StackInputStatus, StackInputsView, VaultStatus};
 pub use operations::Prepared;
 pub use views::{ComplianceReport, EnvironmentView, Overview, ServiceView};
 
@@ -49,6 +52,9 @@ pub struct EngineConfig {
     pub public_url: Option<String>,
     /// Gravité minimale d'une alerte pour ouvrir un incident.
     pub incident_min_severity: Severity,
+    /// Clé du coffre des entrées de stack (`SOCLE_SECRETS_KEY`). Sans clé,
+    /// aucune valeur n'est enregistrée ni déchiffrée.
+    pub secrets: Option<Arc<Cipher>>,
 }
 
 impl EngineConfig {
@@ -61,6 +67,7 @@ impl EngineConfig {
             supervision: Duration::from_secs(2),
             public_url: None,
             incident_min_severity: Severity::Sev3,
+            secrets: None,
         }
     }
 }
@@ -70,6 +77,8 @@ pub struct Engine {
     spec_path: Option<PathBuf>,
     store: Store,
     runner: Arc<dyn StepRunner>,
+    /// Entrées de stack chiffrées : déchiffrées pour l'exécuteur seulement.
+    vault: Vault,
     notifier: Notifier,
     /// Réveille l'envoi des notifications dès qu'une nouvelle est en attente.
     pub(crate) outbox: tokio::sync::Notify,
@@ -87,11 +96,13 @@ impl Engine {
         cfg: EngineConfig,
     ) -> Self {
         let notifier = Notifier::new(cfg.public_url.clone());
+        let vault = Vault::new(store.clone(), cfg.secrets.clone());
         Self {
             spec: RwLock::new(Arc::new(spec)),
             spec_path,
             store,
             runner,
+            vault,
             notifier,
             outbox: tokio::sync::Notify::new(),
             clock: Arc::new(Utc::now),

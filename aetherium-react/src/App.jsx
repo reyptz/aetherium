@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react'
 import { SESSION_EXPIRED, THEME_KEY, api, asArray, clearSession, loadSession, saveSession } from './api'
 import CommandPalette from './components/CommandPalette'
 import Login from './components/Login'
@@ -9,8 +9,10 @@ import Crypto from './views/Crypto'
 import Observability from './views/Observability'
 import Overview from './views/Overview'
 import Shinra from './views/Shinra'
-import SocleOps from './views/SocleOps'
 import Workloads from './views/Workloads'
+
+// Pilotage avancé : chargé à la première ouverture, hors du bundle initial.
+const SocleOps = lazy(() => import('./views/SocleOps'))
 
 const OIDC_ERRORS = {
   denied: 'Le fournisseur d’identité a refusé la connexion.',
@@ -269,7 +271,11 @@ export default function App() {
             onClearInitials={clearInitials}
           />
         ) : null}
-        {view === 'socleops' ? <SocleOps token={token} environments={socleEnvironments} /> : null}
+        {view === 'socleops' ? (
+          <Suspense fallback={<Spinner label="Chargement du pilotage Socle…" />}>
+            <SocleOps token={token} environments={socleEnvironments} />
+          </Suspense>
+        ) : null}
         {view === 'shinra' ? <Shinra token={token} /> : null}
         {view === 'observability' ? <Observability token={token} /> : null}
         {view === 'crypto' ? <Crypto /> : null}

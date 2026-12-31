@@ -35,6 +35,10 @@ pub struct GateInput<'a> {
     pub open_incidents: &'a [OpenIncident],
     pub maintenance_active: bool,
     pub now: DateTime<Utc>,
+    /// Entrées de la stack visée (infra_plan, infra_apply) : `None` si elle
+    /// n'en déclare pas, sinon les manques relevés (valeur requise absente,
+    /// valeur illisible avec la clé du serveur).
+    pub stack_inputs: Option<&'a [String]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +129,19 @@ pub fn evaluate(input: &GateInput<'_>) -> GateReport {
             "urgence",
             "la procédure d'urgence n'est pas autorisée sur cet environnement",
         );
+    }
+
+    // Terraform ne peut pas tourner sans ces valeurs : non contournable.
+    match input.stack_inputs {
+        None => {}
+        Some([]) => c.pass("variables", "valeurs de la stack disponibles"),
+        Some(missing) => c.block(
+            "variables",
+            format!(
+                "à compléter dans Socle → Variables : {}",
+                missing.join(", ")
+            ),
+        ),
     }
 
     // --- Portes de sécurité (chaîne d'approvisionnement) -------------------
@@ -402,6 +419,7 @@ mod tests {
             open_incidents: incidents,
             maintenance_active: false,
             now,
+            stack_inputs: None,
         })
     }
 
@@ -504,6 +522,7 @@ mod tests {
             open_incidents: &[],
             maintenance_active: false,
             now: open_time(),
+            stack_inputs: None,
         });
         assert_eq!(r.decision, GateDecision::AwaitApproval, "{:#?}", r.results);
         assert!(
@@ -536,7 +555,56 @@ mod tests {
             open_incidents: &[],
             maintenance_active: true,
             now: closed_time(),
+            stack_inputs: None,
         });
         assert_eq!(r.decision, GateDecision::Proceed, "{:#?}", r.results);
+    }
+
+    /// Une valeur requise absente bloque le plan, même en urgence.
+    #[test]
+    fn missing_stack_inputs_block_infrastructure_plans() {
+        let spec = sample();
+        let mut req = OperationRequest {
+            environment: "prod".into(),
+            action: Action::InfraPlan {
+                stack: "aws-core".into(),
+            },
+            reason: String::new(),
+            change_ticket: Some("CHG-1042".into()),
+            emergency: true,
+        };
+        let eval = |req: &OperationRequest, inputs: Option<&[String]>| {
+            evaluate(&GateInput {
+                env_name: "prod",
+                env: &spec.environments["prod"],
+                policy: &spec.policies["strict"],
+                request: req,
+                release: None,
+                promoted_from_ok: None,
+                open_incidents: &[],
+                maintenance_active: false,
+                now: open_time(),
+                stack_inputs: inputs,
+            })
+        };
+        let missing = ["allowed_ssh_cidr (à renseigner)".to_string()];
+        let r = eval(&req, Some(&missing));
+        assert_eq!(r.decision, GateDecision::Reject, "{:#?}", r.results);
+        assert!(r.results.iter().any(|g| g.gate == "variables"
+            && g.status == GateStatus::Failed
+            && g.message.contains("allowed_ssh_cidr")));
+        req.emergency = false;
+        let r = eval(&req, Some(&[]));
+        assert!(
+            r.results
+                .iter()
+                .any(|g| g.gate == "variables" && g.status == GateStatus::Passed)
+        );
+        assert!(
+            eval(&req, None)
+                .results
+                .iter()
+                .all(|g| g.gate != "variables")
+        );
     }
 }

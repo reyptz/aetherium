@@ -44,6 +44,9 @@ pub enum Permission {
     Approve,
     ManageIncidents,
     ManageMaintenance,
+    /// Saisie des variables et identifiants des stacks (conservés chiffrés).
+    /// Réservée aux administrateurs : ces valeurs pilotent `infra apply`.
+    ManageStackInputs,
     Admin,
 }
 
@@ -256,6 +259,29 @@ mod tests {
             Some("dev"),
             None
         ));
+    }
+
+    #[test]
+    fn only_administrators_enter_stack_values_in_their_environments() {
+        let spec = spec();
+        let can = |team, env| {
+            is_allowed(
+                &spec,
+                &member(team),
+                Permission::ManageStackInputs,
+                Some(env),
+                None,
+            )
+        };
+        assert!(can("platform", "prod"));
+        assert!(can("chefs", "dev"));
+        assert!(!can("chefs", "prod"));
+        assert!(!can("erp", "dev"));
+        assert!(
+            Role::ALL
+                .iter()
+                .all(|r| *r == Role::Admin || !r.grants(Permission::ManageStackInputs))
+        );
     }
 
     #[test]

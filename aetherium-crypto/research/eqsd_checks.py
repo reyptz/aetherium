@@ -42,6 +42,16 @@ def mul(a, b, q=Q):
     return ((a0 * b0 + a1 * b1) % q, (a0 * b1 + a1 * b0 + a1 * b1) % q)
 
 
+class CheckFailed(AssertionError):
+    """A fact stated in EqSD.md does not hold."""
+
+
+def check(condition: bool, message: str) -> None:
+    """Fail loudly. Unlike ``assert``, this still runs under ``python -O``."""
+    if not condition:
+        raise CheckFailed(message)
+
+
 def mat(a, q=Q):
     """Matrix of multiplication by a acting on column vectors (b0, b1)."""
     a0, a1 = a
@@ -49,22 +59,23 @@ def mat(a, q=Q):
 
 
 def main() -> None:
-    assert is_prime(Q), "q must be prime"
-    assert fib(23) == Q, "q must be F_23"
-    assert Q % 5 == 2, "q must be 2 mod 5"
+    check(is_prime(Q), "q must be prime")
+    check(fib(23) == Q, "q must be F_23")
+    check(Q % 5 == 2, "q must be 2 mod 5")
     # Euler's criterion: 5 is a non-residue iff 5^((q-1)/2) = -1 mod q
-    assert pow(5, (Q - 1) // 2, Q) == Q - 1, "5 must be a non-residue mod q"
+    check(pow(5, (Q - 1) // 2, Q) == Q - 1, "5 must be a non-residue mod q")
     # Hence X^2 - X - 1 (discriminant 5) has no root in F_q: R_q is a field.
-    assert all((x * x - x - 1) % Q for x in range(Q)), "X^2-X-1 must have no root"
+    check(all((x * x - x - 1) % Q for x in range(Q)), "X^2-X-1 must have no root")
 
-    rng = random.Random(1)
+    # Seeded on purpose: reproducible sample of field elements, never a key.
+    rng = random.Random(1)  # nosec B311
     for _ in range(1000):
         a = (rng.randrange(Q), rng.randrange(Q))
         b = (rng.randrange(Q), rng.randrange(Q))
         m = mat(a)
         mb = ((m[0][0] * b[0] + m[0][1] * b[1]) % Q, (m[1][0] * b[0] + m[1][1] * b[1]) % Q)
-        assert mb == mul(a, b), "multiplication matrix mismatch"
-    assert mat((0, 1)) == ((0, 1), (1, 1)), "multiplication by X is the Fibonacci matrix"
+        check(mb == mul(a, b), "multiplication matrix mismatch")
+    check(mat((0, 1)) == ((0, 1), (1, 1)), "multiplication by X is the Fibonacci matrix")
 
     # Every nonzero element is invertible (field): a^(q^2 - 2) * a = 1
     def power(a, e):
@@ -78,7 +89,7 @@ def main() -> None:
     for _ in range(200):
         a = (rng.randrange(Q), rng.randrange(Q))
         if a != (0, 0):
-            assert mul(a, power(a, Q * Q - 2)) == (1, 0), "nonzero element not invertible"
+            check(mul(a, power(a, Q * Q - 2)) == (1, 0), "nonzero element not invertible")
 
     # A_hat = [A | I], z = (z1, z2) != 0 with |z_i| < q. If z1 != 0, A z1 is
     # uniform over R_q^K (R_q is a field): Pr[A_hat z = 0] = q^(-N_HAT).

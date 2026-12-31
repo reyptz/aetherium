@@ -9,7 +9,11 @@
 #   socle_strategy, socle_serial, socle_health_path, socle_operation
 # Variables du service (extra_vars dans socle.yaml) :
 #   service_port, health_port, publish, container_env, volumes, read_only
-- name: "Déploiement {{ socle_service }} {{ socle_version }} ({{ socle_environment }})"
+#
+# Le nom du play est évalué dès l'analyse, avant les vérifications : sans
+# default(), ansible-core ≥ 2.19 refuse le playbook (y compris --syntax-check)
+# quand socle ne l'a pas lancé.
+- name: "Déploiement {{ socle_service | default('?') }} {{ socle_version | default('?') }} ({{ socle_environment | default('?') }})"
   hosts: all
   become: true
   serial: "{{ socle_serial | default([1]) }}"

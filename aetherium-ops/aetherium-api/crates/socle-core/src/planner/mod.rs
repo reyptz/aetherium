@@ -32,6 +32,10 @@ pub struct PlanContext<'a> {
     pub infra_plan_summary: Option<&'a str>,
     /// Instantané résolu (restauration, exercice).
     pub snapshot: Option<&'a str>,
+    /// Entrées de la stack conservées par socle pour cet environnement
+    /// (infra_plan, infra_apply). Le plan ne porte que leurs références :
+    /// l'exécuteur déchiffre les valeurs au lancement de l'outil.
+    pub stack_inputs: &'a [String],
 }
 
 pub fn plan(ctx: &PlanContext<'_>) -> Result<Plan> {

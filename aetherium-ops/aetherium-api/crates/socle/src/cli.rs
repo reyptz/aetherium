@@ -559,6 +559,15 @@ fn load_spec(path: &PathBuf) -> anyhow::Result<Spec> {
     Ok(Spec::from_yaml(&text)?)
 }
 
+/// Clé du coffre des entrées de stack : `SOCLE_SECRETS_KEY`, ou le fichier
+/// désigné par `SOCLE_SECRETS_KEY_FILE`. Jamais en argument : la ligne de
+/// commande est visible de tous les utilisateurs de la machine.
+fn secrets_key() -> anyhow::Result<Option<Arc<crate::vault::Cipher>>> {
+    crate::vault::Cipher::from_env("SOCLE_SECRETS_KEY", "SOCLE_SECRETS_KEY_FILE")
+        .map(|c| c.map(Arc::new))
+        .map_err(anyhow::Error::msg)
+}
+
 async fn local_engine(g: &Global) -> anyhow::Result<Arc<Engine>> {
     let spec = load_spec(&g.spec)?;
     let store = Store::connect(&g.database).await?;
@@ -571,12 +580,14 @@ async fn local_engine(g: &Global) -> anyhow::Result<Arc<Engine>> {
         programs,
         Vec::new(),
     ));
+    let mut cfg = EngineConfig::new(g.repo_root.clone());
+    cfg.secrets = secrets_key()?;
     Ok(Arc::new(Engine::new(
         spec,
         Some(g.spec.clone()),
         store,
         runner,
-        EngineConfig::new(g.repo_root.clone()),
+        cfg,
     )))
 }
 
@@ -672,6 +683,14 @@ async fn serve(g: &Global, a: ServeArgs) -> anyhow::Result<()> {
     ));
     let mut cfg = EngineConfig::new(g.repo_root.clone());
     cfg.public_url.clone_from(&a.public_url);
+    cfg.secrets = secrets_key()?;
+    match &cfg.secrets {
+        Some(c) => tracing::info!(kid = %c.kid(), "coffre des entrées de stack : clé chargée"),
+        None => tracing::warn!(
+            "coffre des entrées de stack sans clé (SOCLE_SECRETS_KEY) : \
+             la console ne peut pas enregistrer de valeurs"
+        ),
+    }
     let engine = Arc::new(Engine::new(spec, Some(g.spec.clone()), store, runner, cfg));
     let oidc = a.oidc_issuer.clone().map(|issuer| OidcConfig {
         issuer,

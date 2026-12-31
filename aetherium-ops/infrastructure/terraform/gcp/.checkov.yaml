@@ -3,4 +3,7 @@
 framework:
   - terraform
 compact: true
-skip-check: []
+
+skip-check:
+  - CKV_GCP_65  # Groupes Google pour le RBAC : nécessite un domaine Google Workspace / Cloud Identity (groupe gke-security-groups@<domaine>)
+  - CKV_GCP_69  # Faux positif : le pool par défaut est supprimé (remove_default_node_pool) et le pool google_container_node_pool.main active GKE_METADATA

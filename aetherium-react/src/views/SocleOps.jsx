@@ -21,6 +21,7 @@ const TABS = [
   { id: 'maintenance', label: 'Maintenance' },
   { id: 'compliance', label: 'Conformité' },
   { id: 'tokens', label: 'Jetons API' },
+  { id: 'inputs', label: 'Variables' },
   { id: 'governance', label: 'Gouvernance' },
 ]
 
@@ -994,6 +995,412 @@ function TokensTab({ token }) {
 }
 
 // ---------------------------------------------------------------------------
+// Variables des stacks : saisies ici, chiffrées par socle (AES-256-GCM) et
+// jamais relues. La console n'en connaît que l'état.
+// ---------------------------------------------------------------------------
+
+const MAX_INPUT_BYTES = 32 * 1024
+
+function inputBadge(input) {
+  switch (input.state) {
+    case 'stored':
+      return { label: 'Enregistrée', tone: 'good' }
+    case 'unreadable':
+      return { label: 'À ressaisir', tone: 'bad' }
+    case 'environment':
+      return { label: 'Fournie par le serveur', tone: 'neutral' }
+    default:
+      return input.required ? { label: 'À renseigner', tone: 'warn' } : { label: 'Non renseignée', tone: 'neutral' }
+  }
+}
+
+// Le serveur reste juge : sans whoami lisible, la saisie est proposée et un
+// refus s'affiche tel quel.
+function canManageInputs(who, environment) {
+  if (!who) return true
+  if (who.is_admin) return true
+  return asArray(who.bindings).some((b) => {
+    const scope = asArray(b.environments)
+    return b.role === 'admin' && (scope.length === 0 || scope.includes('*') || scope.includes(environment))
+  })
+}
+
+function hasStackInputs(stack) {
+  return Object.keys(stack?.variables || {}).length + Object.keys(stack?.credentials || {}).length > 0
+}
+
+function Notice({ children }) {
+  return (
+    <div className="rounded-xl border border-warn/25 bg-warn-soft px-4 py-3 text-[13px] text-warn-ink" role="status">
+      {children}
+    </div>
+  )
+}
+
+function InputsTab({ token }) {
+  const [catalog, setCatalog] = useState(null)
+  const [error, setError] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [selection, setSelection] = useState({ stack: '', environment: '' })
+
+  const loadCatalog = useCallback(() => {
+    setLoading(true)
+    Promise.all([api('/v1/socle/spec', { token }), api('/v1/socle/whoami', { token }).catch(() => null)])
+      .then(([spec, who]) => {
+        const stacks = Object.entries(spec?.stacks || {})
+          .filter(([, s]) => hasStackInputs(s))
+          .map(([name, s]) => ({ name, provider: s.provider, environments: asArray(s.environments) }))
+        setCatalog({ stacks, who })
+        setSelection((current) => {
+          const stack = stacks.find((s) => s.name === current.stack) || stacks[0]
+          if (!stack) return { stack: '', environment: '' }
+          const environment = stack.environments.includes(current.environment) ? current.environment : stack.environments[0] || ''
+          return { stack: stack.name, environment }
+        })
+        setError('')
+      })
+      .catch((err) => setError(err.message))
+      .finally(() => setLoading(false))
+  }, [token])
+
+  useEffect(() => {
+    queueMicrotask(() => loadCatalog())
+  }, [loadCatalog])
+
+  const stacks = catalog?.stacks || []
+  const current = stacks.find((s) => s.name === selection.stack)
+
+  return (
+    <div className="grid gap-4">
+      <p className="text-[13px] text-ink-2">
+        Variables Terraform et identifiants des fournisseurs : chiffrés par socle, transmis aux seules commandes Terraform de la stack, jamais réaffichés
+      </p>
+      <ErrorBanner error={error} onRetry={loadCatalog} />
+      {loading && !catalog ? <Spinner label="Chargement…" /> : null}
+      {catalog && stacks.length === 0 ? (
+        <Surface>
+          <EmptyState
+            title="Aucune entrée déclarée"
+            hint="Déclarez les variables et identifiants d’une stack dans socle.yaml (stacks.<nom>.variables et credentials), puis rechargez la spécification."
+          />
+        </Surface>
+      ) : null}
+      {current ? (
+        <>
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <Field label="Stack">
+              <select
+                value={selection.stack}
+                onChange={(e) => {
+                  const next = stacks.find((s) => s.name === e.target.value)
+                  if (next) setSelection({ stack: next.name, environment: next.environments[0] || '' })
+                }}
+              >
+                {stacks.map((s) => (
+                  <option key={s.name} value={s.name}>
+                    {s.name} ({s.provider})
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Environnement">
+              <select value={selection.environment} onChange={(e) => setSelection({ ...selection, environment: e.target.value })}>
+                {current.environments.map((env) => (
+                  <option key={env} value={env}>
+                    {env}
+                  </option>
+                ))}
+              </select>
+            </Field>
+          </div>
+          <StackInputs
+            key={`${selection.stack}/${selection.environment}`}
+            token={token}
+            stack={selection.stack}
+            environment={selection.environment}
+            canManage={canManageInputs(catalog.who, selection.environment)}
+          />
+        </>
+      ) : null}
+    </div>
+  )
+}
+
+function StackInputs({ token, stack, environment, canManage }) {
+  const base = `/v1/socle/stacks/${encodeURIComponent(stack)}/environments/${encodeURIComponent(environment)}/inputs`
+  const { data, error, loading, load } = useSocle(token, base)
+  const [editing, setEditing] = useState(null)
+  const [value, setValue] = useState('')
+  const [visible, setVisible] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState('')
+  const [formError, setFormError] = useState('')
+  const [confirmDelete, setConfirmDelete] = useState(null)
+
+  const inputs = asArray(data?.inputs)
+  const orphans = asArray(data?.orphans)
+  const vault = data?.vault
+  const writable = canManage && Boolean(vault?.configured)
+  const blocking = inputs.filter((i) => i.required && (i.state === 'missing' || i.state === 'unreadable'))
+  const tooLong = new TextEncoder().encode(value).length > MAX_INPUT_BYTES
+
+  function open(input) {
+    setEditing(input)
+    setValue('')
+    setVisible(false)
+    setFormError('')
+  }
+
+  // La valeur saisie ne survit pas au formulaire.
+  function close() {
+    setEditing(null)
+    setValue('')
+    setVisible(false)
+  }
+
+  async function save(e) {
+    e.preventDefault()
+    if (!editing) return
+    setBusy(true)
+    setFormError('')
+    try {
+      const saved = await api(`${base}/${encodeURIComponent(editing.name)}`, { method: 'PUT', body: { value }, token })
+      setMessage(`${editing.name} chiffrée et enregistrée (version ${saved?.version ?? '?'}). Elle ne sera plus affichée.`)
+      close()
+      load()
+    } catch (err) {
+      setFormError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function remove() {
+    if (!confirmDelete) return
+    const name = confirmDelete.name
+    setBusy(true)
+    try {
+      await api(`${base}/${encodeURIComponent(name)}`, { method: 'DELETE', token })
+      setMessage(`Valeur de ${name} supprimée.`)
+      if (editing?.name === name) close()
+      load()
+    } catch (err) {
+      setFormError(err.message)
+    } finally {
+      setConfirmDelete(null)
+      setBusy(false)
+    }
+  }
+
+  // Lu dans le navigateur, envoyé seulement à l'enregistrement.
+  async function loadFile(e) {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    if (file.size > MAX_INPUT_BYTES) {
+      setFormError(`Fichier trop volumineux (${MAX_INPUT_BYTES / 1024} Kio au plus).`)
+      return
+    }
+    try {
+      setValue((await file.text()).replace(/\r?\n$/, ''))
+      setFormError('')
+    } catch {
+      setFormError('Lecture du fichier impossible.')
+    }
+  }
+
+  const stored = (input) => input.state === 'stored' || input.state === 'unreadable'
+
+  return (
+    <div className="grid gap-4">
+      <ErrorBanner error={error || formError} onRetry={() => { setFormError(''); load(true) }} />
+      <SuccessBanner message={message} onDismiss={() => setMessage('')} />
+      {vault && !vault.configured ? (
+        <Notice>
+          Coffre non configuré : aucune valeur ne peut être enregistrée. Définissez <span className="mono">AETHERIUM_SOCLE_SECRETS_KEY</span>{' '}
+          (<span className="mono">SOCLE_SECRETS_KEY</span> pour un socle autonome), puis redémarrez l’API.
+        </Notice>
+      ) : null}
+      {data && !canManage ? <Notice>Lecture seule : la saisie est réservée aux administrateurs de l’environnement {environment}.</Notice> : null}
+      {blocking.length > 0 ? (
+        <Notice>
+          Plans de {stack} en {environment} bloqués tant que ces entrées requises manquent : {blocking.map((i) => i.name).join(', ')}.
+        </Notice>
+      ) : null}
+
+      {editing ? (
+        <Surface title={`${stored(editing) ? 'Remplacer' : 'Saisir'} ${editing.name}`} subtitle={`Transmise à Terraform comme ${editing.env}`}>
+          <form className="grid gap-4" onSubmit={save} autoComplete="off">
+            <Field
+              label="Valeur"
+              hint={
+                editing.multiline
+                  ? 'Collez le contenu complet ou chargez le fichier : il est chiffré à l’enregistrement et ne sera plus affiché.'
+                  : 'Une seule ligne, chiffrée à l’enregistrement et plus jamais affichée.'
+              }
+            >
+              {editing.multiline ? (
+                <textarea
+                  className="mono"
+                  rows={8}
+                  aria-label={`Valeur de ${editing.name}`}
+                  value={value}
+                  onChange={(e) => setValue(e.target.value)}
+                  spellCheck={false}
+                  autoComplete="off"
+                  required
+                />
+              ) : (
+                <div className="flex gap-2">
+                  <input
+                    className="mono"
+                    type={visible ? 'text' : 'password'}
+                    aria-label={`Valeur de ${editing.name}`}
+                    value={value}
+                    onChange={(e) => setValue(e.target.value)}
+                    autoComplete="new-password"
+                    spellCheck={false}
+                    required
+                  />
+                  <button type="button" className="btn btn-ghost" aria-pressed={visible} onClick={() => setVisible((v) => !v)}>
+                    {visible ? 'Masquer' : 'Afficher'}
+                  </button>
+                </div>
+              )}
+            </Field>
+            {tooLong ? <p className="text-[12px] text-bad-ink">Valeur trop longue ({MAX_INPUT_BYTES / 1024} Kio au plus).</p> : null}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {editing.multiline ? (
+                <label className="btn btn-sm cursor-pointer">
+                  Charger un fichier
+                  <input type="file" className="sr-only" accept=".json,application/json,text/plain" onChange={loadFile} />
+                </label>
+              ) : (
+                <span />
+              )}
+              <div className="flex gap-2">
+                <button type="button" className="btn btn-ghost" onClick={close}>
+                  Annuler
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={busy || !value || tooLong}>
+                  {busy ? 'Chiffrement…' : 'Chiffrer et enregistrer'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </Surface>
+      ) : null}
+
+      <Surface
+        title={`Entrées de ${stack} en ${environment}`}
+        subtitle={vault?.configured ? `Chiffrées en AES-256-GCM, clé ${vault.kid}` : undefined}
+        flush
+      >
+        {loading && !data ? <Spinner label="Chargement…" /> : null}
+        {data ? (
+          <div className="overflow-x-auto">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Entrée</th>
+                  <th>Transmise comme</th>
+                  <th>État</th>
+                  <th>Dernière saisie</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {inputs.map((input) => {
+                  const badge = inputBadge(input)
+                  return (
+                    <tr key={input.name}>
+                      <td>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <strong className="mono text-[12.5px] font-semibold text-ink">{input.name}</strong>
+                          {input.required ? <span className="chip chip-neutral">requise</span> : null}
+                        </div>
+                        {input.description ? <p className="mt-0.5 text-[12px] text-ink-3">{input.description}</p> : null}
+                      </td>
+                      <td className="mono text-[12px] text-ink-2">{input.env}</td>
+                      <td>
+                        <StatusBadge status={input.state} label={badge.label} tone={badge.tone} />
+                      </td>
+                      <td className="tnum text-[12.5px] text-ink-2">
+                        {input.updated_at ? `${fmtRelative(input.updated_at)} · ${input.updated_by} · v${input.version}` : '—'}
+                      </td>
+                      <td>
+                        <div className="flex justify-end gap-2">
+                          <button type="button" className="btn btn-sm" disabled={!writable} onClick={() => open(input)}>
+                            {stored(input) ? 'Remplacer' : 'Saisir'}
+                          </button>
+                          {input.version ? (
+                            <button type="button" className="btn btn-sm btn-danger" disabled={!canManage} onClick={() => setConfirmDelete(input)}>
+                              Supprimer
+                            </button>
+                          ) : null}
+                        </div>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : null}
+      </Surface>
+
+      {orphans.length > 0 ? (
+        <Surface title="Valeurs orphelines" subtitle="Entrées retirées de socle.yaml : plus jamais transmises, à supprimer" flush>
+          <div className="overflow-x-auto">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Entrée</th>
+                  <th>Dernière saisie</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {orphans.map((o) => (
+                  <tr key={o.name}>
+                    <td className="mono text-[12.5px]">{o.name}</td>
+                    <td className="tnum text-[12.5px] text-ink-2">
+                      {fmtRelative(o.updated_at)} · {o.updated_by}
+                    </td>
+                    <td>
+                      <div className="flex justify-end">
+                        <button type="button" className="btn btn-sm btn-danger" disabled={!canManage} onClick={() => setConfirmDelete(o)}>
+                          Supprimer
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Surface>
+      ) : null}
+
+      <ConfirmDialog
+        open={Boolean(confirmDelete)}
+        title={`Supprimer la valeur de ${confirmDelete?.name} ?`}
+        description={
+          confirmDelete?.required
+            ? 'Entrée requise : les plans de cette stack seront bloqués jusqu’à une nouvelle saisie, sauf si le serveur la fournit dans son environnement. La valeur chiffrée est effacée définitivement.'
+            : 'La stack reprendra la valeur de l’environnement du serveur, s’il en fournit une. La valeur chiffrée est effacée définitivement.'
+        }
+        confirmLabel="Supprimer"
+        tone="danger"
+        busy={busy}
+        onConfirm={remove}
+        onCancel={() => setConfirmDelete(null)}
+      />
+    </div>
+  )
+}
+
+// ---------------------------------------------------------------------------
 // Gouvernance (whoami, verrous, spec, reload, webhook Alertmanager)
 // ---------------------------------------------------------------------------
 
@@ -1205,7 +1612,7 @@ export default function SocleOps({ token, environments }) {
     <div className="grid animate-fade-up gap-5">
       <div>
         <h1 className="text-[20px] font-semibold tracking-tight text-ink">Socle — Pilotage avancé</h1>
-        <p className="mt-0.5 text-[13px] text-ink-2">Releases, incidents, sauvegardes, maintenance, conformité, jetons et gouvernance</p>
+        <p className="mt-0.5 text-[13px] text-ink-2">Releases, incidents, sauvegardes, maintenance, conformité, jetons, variables des stacks et gouvernance</p>
       </div>
       <div className="segmented max-sm:w-full max-sm:justify-between" role="tablist" aria-label="Sections Socle">
         {TABS.map((t) => (
@@ -1228,6 +1635,7 @@ export default function SocleOps({ token, environments }) {
       {tab === 'maintenance' ? <MaintenanceTab token={token} environments={environments} /> : null}
       {tab === 'compliance' ? <ComplianceTab token={token} /> : null}
       {tab === 'tokens' ? <TokensTab token={token} /> : null}
+      {tab === 'inputs' ? <InputsTab token={token} /> : null}
       {tab === 'governance' ? <GovernanceTab token={token} /> : null}
     </div>
   )

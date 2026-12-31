@@ -1,0 +1,19 @@
+# GitHub Pages (Jekyll, déploiement depuis la branche main) publie la
+# documentation du dépôt : README, docs/ et pages HTML de spécification.
+#
+# Jekyll prend pour une page tout fichier qui commence par « --- » et
+# interprète ses {{ … }} et {% … %} comme du Liquid. Les playbooks Ansible
+# (Jinja) et les règles d'alerte Prometheus (gabarits Go) font alors échouer
+# tout le build : ces dossiers, qui ne sont pas de la documentation, sont
+# exclus.
+exclude:
+  - aetherium-ops/infrastructure/
+  - aetherium-ops/observability/
+  # Exclusions par défaut de Jekyll, remplacées par cette liste.
+  - Gemfile
+  - Gemfile.lock
+  - node_modules/
+  - vendor/bundle/
+  - vendor/cache/
+  - vendor/gems/
+  - vendor/ruby/

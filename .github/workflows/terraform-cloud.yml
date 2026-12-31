@@ -71,20 +71,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - stack: aws
-            soft_fail: false
-          # Nouvelles zones d'accueil : rapport non bloquant le temps de traiter
-          # (corriger ou justifier les premiers écarts), puis passer
-          # soft_fail à false comme pour AWS.
-          - stack: azure
-            soft_fail: true
-          - stack: gcp
-            soft_fail: true
-          - stack: ovh
-            soft_fail: true
-          - stack: scaleway
-            soft_fail: true
+        # Bloquant pour chaque zone d'accueil : les écarts assumés sont
+        # justifiés dans son .checkov.yaml (écart + condition pour le lever).
+        stack: [aws, azure, gcp, ovh, scaleway]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -94,8 +83,9 @@ jobs:
         uses: bridgecrewio/checkov-action@v12.3126.0
         with:
           directory: aetherium-ops/infrastructure/terraform/${{ matrix.stack }}
+          config_file: aetherium-ops/infrastructure/terraform/${{ matrix.stack }}/.checkov.yaml
           framework: terraform
-          soft_fail: ${{ matrix.soft_fail }}
+          soft_fail: false
           output_format: cli
 
   plan:

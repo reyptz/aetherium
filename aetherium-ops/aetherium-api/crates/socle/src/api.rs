@@ -1,6 +1,7 @@
 //! API REST (`/api/v1`) et service de la console. Tous les points d'entrée
 //! délèguent au même [`Engine`] que la CLI : aucune logique métier ici.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,7 +10,7 @@ use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Extension, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -17,7 +18,7 @@ use socle_core::CoreError;
 use socle_core::duration::HumanDuration;
 use socle_core::incident::{AlertmanagerPayload, IncidentStatus, NewIncident};
 use socle_core::operation::{ApprovalDecision, OperationRequest};
-use socle_core::rbac::Principal;
+use socle_core::rbac::{Principal, Role};
 use socle_core::release::NewRelease;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::timeout::TimeoutLayer;
@@ -149,6 +150,14 @@ fn api_routes() -> Router<AppState> {
         .route("/compliance", get(compliance))
         .route("/tokens", get(list_tokens).post(create_token))
         .route("/tokens/{id}", axum::routing::delete(revoke_token))
+        .route(
+            "/stacks/{stack}/environments/{environment}/inputs",
+            get(list_stack_inputs),
+        )
+        .route(
+            "/stacks/{stack}/environments/{environment}/inputs/{name}",
+            put(set_stack_input).delete(delete_stack_input),
+        )
         .route("/locks", get(locks))
 }
 
@@ -317,13 +326,16 @@ pub async fn render_metrics(engine: &Engine) -> crate::Result<String> {
 // ---------------------------------------------------------------------------
 
 async fn whoami(State(s): State<AppState>, Extension(p): Extension<Principal>) -> Json<Value> {
-    let mut v = serde_json::to_value(s.engine.whoami(&p)).unwrap_or(Value::Null);
+    let who = s.engine.whoami(&p);
+    // Rôles effectifs : ceux des liaisons d'accès des équipes du principal.
+    let roles: BTreeSet<Role> = who.bindings.iter().map(|b| b.role).collect();
+    let mut v = serde_json::to_value(&who).unwrap_or(Value::Null);
     // Champs à plat pour la console Aetherium (qui lit subject/teams/roles).
     v["subject"] = json!(p.id);
     v["username"] = json!(p.id);
     v["display_name"] = json!(p.display_name);
     v["teams"] = serde_json::to_value(&p.teams).unwrap_or(Value::Null);
-    v["roles"] = serde_json::to_value(&p.teams).unwrap_or(Value::Null);
+    v["roles"] = serde_json::to_value(&roles).unwrap_or(Value::Null);
     v["oidc"] = json!(s.auth.oidc_enabled());
     Json(v)
 }
@@ -796,6 +808,52 @@ async fn revoke_token(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     s.engine.revoke_token(&p, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Entrées de stack (valeurs chiffrées, jamais renvoyées)
+// ---------------------------------------------------------------------------
+
+async fn list_stack_inputs(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path((stack, environment)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(json!(
+        s.engine.stack_inputs(&p, &stack, &environment).await?
+    )))
+}
+
+/// Corps d'une saisie. Volontairement sans `Debug` : la valeur ne doit
+/// apparaître dans aucune trace.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InputValue {
+    value: String,
+}
+
+async fn set_stack_input(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path((stack, environment, name)): Path<(String, String, String)>,
+    Json(b): Json<InputValue>,
+) -> ApiResult<Json<Value>> {
+    let status = s
+        .engine
+        .set_stack_input(&p, &stack, &environment, &name, &b.value)
+        .await?;
+    Ok(Json(json!(status)))
+}
+
+async fn delete_stack_input(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path((stack, environment, name)): Path<(String, String, String)>,
+) -> ApiResult<StatusCode> {
+    s.engine
+        .delete_stack_input(&p, &stack, &environment, &name)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

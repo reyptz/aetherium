@@ -24,7 +24,8 @@ from __future__ import annotations
 
 import hashlib
 import os
-import subprocess
+# Only to start this same interpreter in the downgrade check (attack 6).
+import subprocess  # nosec B404
 import sys
 from dataclasses import dataclass
 from typing import Callable, List
@@ -149,7 +150,9 @@ def a02_mlkem_layer_compromised() -> Result:
     """
     kp = keygen()
     art, k_real, ss_pq, _ = _encapsulate_exposed(kp.pk)
-    assert decapsulate(kp.sk, kp.pk, art) == k_real
+    # Precondition, kept under `python -O`: the exposed session is genuine.
+    if decapsulate(kp.sk, kp.pk, art) != k_real:
+        raise RuntimeError("exposed encapsulation does not decapsulate to K_final")
     th = transcript(kp.pk, art.C_kyber, art.C_x25519, art.S_final, art.epsilon)
     # Best public substitutes for the missing X25519 secret.
     guesses = [art.C_x25519, _split(kp.pk, kem.PK_BYTES)[1], b"\x00" * 32]
@@ -216,8 +219,9 @@ def a06_backend_downgrade() -> Result:
     code = ("import sys; sys.modules['kem_kyber'] = None; "
             "sys.path.insert(0, %r); import kem" % ROOT)
     env = {k: v for k, v in os.environ.items() if k != "AETHERIUM_ALLOW_STUB"}
-    r = subprocess.run([sys.executable, "-c", code], env=env,
-                       capture_output=True, text=True)
+    # Fixed argv (this interpreter, a constant snippet), no shell, no outside input.
+    r = subprocess.run([sys.executable, "-c", code], env=env,  # nosec B603
+                       capture_output=True, text=True, timeout=120, check=False)
     downgraded = r.returncode == 0
     return Result("silent-downgrade-to-stub", downgraded,
                   "import without ML-KEM " +

@@ -54,6 +54,11 @@ targets:
 # Infrastructure (Terraform / OpenTofu) : plan puis application du plan
 # approuvé ; détection de dérive planifiée.
 # -----------------------------------------------------------------------------
+# Entrées saisies dans la console (Socle -> Variables), chiffrées en base :
+# `variables` deviennent TF_VAR_<nom>, `credentials` gardent leur nom. Seuls
+# les noms sont déclarés ici, jamais de valeur. Une entrée absente du coffre
+# peut venir de l'environnement du serveur ; une entrée `required` absente
+# des deux bloque le plan.
 stacks:
   aws-core:
     provider: aws-paris
@@ -63,6 +68,21 @@ stacks:
     var_files: ["env/{env}.tfvars"]
     backend_config: "backend/{env}.hcl"
     drift_check: 24h
+    variables:
+      allowed_ssh_cidr:
+        required: true
+        description: "Plage CIDR autorisée en SSH sur le bastion (ex. 203.0.113.10/32)"
+      db_password:
+        description: "Mot de passe administrateur de DocumentDB ; vide : généré aléatoirement"
+      redis_auth_token:
+        description: "Jeton AUTH d'ElastiCache Redis ; vide : généré aléatoirement"
+    credentials:
+      AWS_ACCESS_KEY_ID:
+        description: "Clé d'accès IAM (inutile avec un rôle d'instance)"
+      AWS_SECRET_ACCESS_KEY:
+        description: "Secret de la clé d'accès IAM"
+      AWS_SESSION_TOKEN:
+        description: "Jeton de session STS, pour des identifiants temporaires"
   azure-dr:
     provider: azure-fr
     path: infrastructure/terraform/azure
@@ -70,6 +90,22 @@ stacks:
     var_files: ["env/{env}.tfvars"]
     backend_config: "backend/{env}.hcl"
     drift_check: 24h
+    variables:
+      subscription_id:
+        required: true
+        description: "Identifiant de l'abonnement Azure cible"
+      api_authorized_cidrs:
+        required: true
+        description: "Plages autorisées sur l'API AKS, en liste HCL (ex. [\"203.0.113.10/32\"])"
+    credentials:
+      ARM_TENANT_ID:
+        description: "Locataire Microsoft Entra du principal de service"
+      ARM_CLIENT_ID:
+        description: "Identifiant d'application du principal de service"
+      ARM_CLIENT_SECRET:
+        description: "Secret du principal de service"
+      ARM_SUBSCRIPTION_ID:
+        description: "Abonnement du compte de stockage de l'état Terraform"
   gcp-preview:
     provider: gcp-paris
     path: infrastructure/terraform/gcp
@@ -77,6 +113,17 @@ stacks:
     var_files: ["env/{env}.tfvars"]
     backend_config: "backend/{env}.hcl"
     drift_check: 24h
+    variables:
+      project_id:
+        required: true
+        description: "Identifiant du projet Google Cloud"
+      api_authorized_cidrs:
+        required: true
+        description: "Plages autorisées sur l'API GKE, en liste HCL (ex. [\"203.0.113.10/32\"])"
+    credentials:
+      GOOGLE_CREDENTIALS:
+        multiline: true
+        description: "Clé JSON du compte de service (fournisseur et état GCS)"
   ovh-backup:
     provider: ovh-gra
     path: infrastructure/terraform/ovh
@@ -84,6 +131,21 @@ stacks:
     var_files: ["env/{env}.tfvars"]
     backend_config: "backend/{env}.hcl"
     drift_check: 24h
+    variables:
+      service_name:
+        required: true
+        description: "Identifiant du projet Public Cloud OVHcloud"
+    credentials:
+      OVH_APPLICATION_KEY:
+        description: "Clé d'application de l'API OVHcloud"
+      OVH_APPLICATION_SECRET:
+        description: "Secret d'application de l'API OVHcloud"
+      OVH_CONSUMER_KEY:
+        description: "Clé consommateur de l'API OVHcloud"
+      AWS_ACCESS_KEY_ID:
+        description: "Clé S3 d'OVHcloud Object Storage (état Terraform)"
+      AWS_SECRET_ACCESS_KEY:
+        description: "Secret S3 d'OVHcloud Object Storage (état Terraform)"
   scaleway-backup:
     provider: scaleway-par
     path: infrastructure/terraform/scaleway
@@ -91,6 +153,17 @@ stacks:
     var_files: ["env/{env}.tfvars"]
     backend_config: "backend/{env}.hcl"
     drift_check: 24h
+    credentials:
+      SCW_ACCESS_KEY:
+        description: "Clé d'accès de l'API Scaleway"
+      SCW_SECRET_KEY:
+        description: "Secret de l'API Scaleway"
+      SCW_DEFAULT_PROJECT_ID:
+        description: "Projet Scaleway par défaut"
+      AWS_ACCESS_KEY_ID:
+        description: "Clé S3 de Scaleway Object Storage (état Terraform), en général SCW_ACCESS_KEY"
+      AWS_SECRET_ACCESS_KEY:
+        description: "Secret S3 de Scaleway Object Storage (état Terraform), en général SCW_SECRET_KEY"
 
 # -----------------------------------------------------------------------------
 # Environnements et politiques

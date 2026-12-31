@@ -227,6 +227,14 @@ async fn build_socle(cfg: &SocleConfig, jwt_secret: &str) -> anyhow::Result<Socl
     if !cfg.public_url.is_empty() {
         engine_cfg.public_url = Some(cfg.public_url.clone());
     }
+    engine_cfg.secrets.clone_from(&cfg.secrets);
+    match &cfg.secrets {
+        Some(c) => tracing::info!(kid = %c.kid(), "coffre des entrées de stack : clé chargée"),
+        None => tracing::warn!(
+            "coffre des entrées de stack sans clé (AETHERIUM_SOCLE_SECRETS_KEY) : \
+             la console ne peut pas enregistrer de valeurs"
+        ),
+    }
     let engine = Arc::new(socle::engine::Engine::new(
         spec,
         Some(cfg.spec.clone()),

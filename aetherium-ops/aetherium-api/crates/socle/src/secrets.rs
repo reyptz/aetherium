@@ -1,6 +1,7 @@
-//! Résolution des références de secrets au moment de l'exécution. socle ne
-//! stocke aucun secret : il interroge le coffre du fournisseur concerné
-//! (multi-cloud) puis masque la valeur dans tous les journaux.
+//! Résolution des références de secrets externes au moment de l'exécution :
+//! socle interroge le coffre du fournisseur concerné (multi-cloud), sans
+//! conserver la valeur, puis la masque dans tous les journaux. Les entrées
+//! de stack saisies dans la console relèvent, elles, de [`crate::vault`].
 
 use std::process::Stdio;
 use std::time::Duration;

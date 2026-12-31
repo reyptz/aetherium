@@ -18,7 +18,7 @@ disponibilité).
 | VMs RHEL | Ansible (Podman/Quadlet), par lots | Outillage existant du lab, sans agent supplémentaire |
 | Infrastructure | Terraform/OpenTofu, plan puis application du plan approuvé | Ce qui est appliqué est exactement ce qui a été approuvé |
 | Persistance | MongoDB en replica set (un nœud en lab, trois en production) | Transactions multi-documents ; HA par réplicas sans état |
-| Secrets | Références uniquement (`env:`, `file:`, `vault:`, `aws-sm:`, `azure-kv:`, `gcp-sm:`) | socle ne stocke aucun secret ; valeurs masquées dans tous les journaux |
+| Secrets | Références (`env:`, `file:`, `vault:`, `aws-sm:`, `azure-kv:`, `gcp-sm:`) ; entrées de stack saisies dans la console, chiffrées en AES-256-GCM | Les valeurs ne sortent du coffre que vers l'exécuteur ; elles sont masquées dans tous les journaux |
 | Identité | OIDC (Entra ID, Keycloak, Okta, Google) + jetons d'API hachés | Groupes du fournisseur d'identité → équipes → rôles |
 
 ## Vue d'ensemble

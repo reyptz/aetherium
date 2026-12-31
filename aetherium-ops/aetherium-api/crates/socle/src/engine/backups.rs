@@ -194,9 +194,11 @@ impl Engine {
                 continue;
             };
             for env in &stack.environments {
+                // Un plan refusé (valeur requise absente, par exemple) compte :
+                // il est retenté à l'échéance suivante, pas à chaque tour.
                 let last = self
                     .store
-                    .finished_operations(env, &["infra_plan"], name, 1)
+                    .concluded_operations(env, &["infra_plan"], name, 1)
                     .await?;
                 let due = last
                     .first()

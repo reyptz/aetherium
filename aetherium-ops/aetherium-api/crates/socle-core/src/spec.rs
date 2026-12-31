@@ -235,6 +235,85 @@ pub struct Stack {
     /// Cadence de détection de dérive (plan planifié).
     #[serde(default)]
     pub drift_check: Option<HumanDuration>,
+    /// Variables Terraform saisies dans la console et conservées chiffrées
+    /// par socle ; transmises au plan par `TF_VAR_<nom>`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub variables: BTreeMap<String, StackInput>,
+    /// Identifiants du fournisseur ou du backend d'état (variables
+    /// d'environnement : `ARM_CLIENT_SECRET`, `AWS_ACCESS_KEY_ID`…), saisis
+    /// dans la console et conservés chiffrés par socle.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub credentials: BTreeMap<String, StackInput>,
+}
+
+/// Nombre maximal d'entrées (variables et identifiants) par stack.
+pub const MAX_STACK_INPUTS: usize = 64;
+
+/// Valeur attendue par une stack. La spécification la décrit sans jamais
+/// la contenir : la valeur est saisie dans la console, ou fournie par
+/// l'environnement du serveur.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StackInput {
+    /// Aide affichée dans la console.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Exigée avant tout plan : un plan sans cette valeur est refusé par la
+    /// porte « variables ».
+    #[serde(default)]
+    pub required: bool,
+    /// Valeur sur plusieurs lignes (clé JSON d'un compte de service…).
+    #[serde(default)]
+    pub multiline: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputKind {
+    /// Variable Terraform (`TF_VAR_<nom>`).
+    Variable,
+    /// Variable d'environnement lue par le fournisseur ou le backend d'état.
+    Credential,
+}
+
+impl InputKind {
+    /// Variable d'environnement qui porte la valeur.
+    pub fn env_name(self, name: &str) -> String {
+        match self {
+            InputKind::Variable => format!("TF_VAR_{name}"),
+            InputKind::Credential => name.to_string(),
+        }
+    }
+}
+
+impl Stack {
+    /// Entrée déclarée sous ce nom.
+    pub fn input(&self, name: &str) -> Option<(InputKind, &StackInput)> {
+        self.variables
+            .get(name)
+            .map(|i| (InputKind::Variable, i))
+            .or_else(|| {
+                self.credentials
+                    .get(name)
+                    .map(|i| (InputKind::Credential, i))
+            })
+    }
+
+    /// Entrées déclarées : variables, puis identifiants.
+    pub fn inputs(&self) -> impl Iterator<Item = (&str, InputKind, &StackInput)> {
+        self.variables
+            .iter()
+            .map(|(n, i)| (n.as_str(), InputKind::Variable, i))
+            .chain(
+                self.credentials
+                    .iter()
+                    .map(|(n, i)| (n.as_str(), InputKind::Credential, i)),
+            )
+    }
+
+    pub fn has_inputs(&self) -> bool {
+        !self.variables.is_empty() || !self.credentials.is_empty()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1000,6 +1079,37 @@ impl Spec {
                     "stack {name} : drift_check doit être d'au moins 5 minutes"
                 ));
             }
+            if s.variables.len() + s.credentials.len() > MAX_STACK_INPUTS {
+                v.err(format!(
+                    "stack {name} : {MAX_STACK_INPUTS} variables et identifiants au plus"
+                ));
+            }
+            for input in s.variables.keys() {
+                if !names::is_valid_tf_variable(input) {
+                    v.err(format!(
+                        "stack {name} : variable « {input} » invalide (minuscules, chiffres et _ ; 64 car. max.)"
+                    ));
+                }
+            }
+            for input in s.credentials.keys() {
+                if !names::is_valid_credential_env(input) {
+                    v.err(format!(
+                        "stack {name} : identifiant « {input} » refusé (variable en majuscules préfixée par {})",
+                        names::CREDENTIAL_PREFIXES.join(", ")
+                    ));
+                }
+            }
+            for (input, _, decl) in s.inputs() {
+                if decl
+                    .description
+                    .as_ref()
+                    .is_some_and(|d| d.chars().count() > 300)
+                {
+                    v.err(format!(
+                        "stack {name} : description de « {input} » trop longue (300 car. max.)"
+                    ));
+                }
+            }
         }
     }
 
@@ -1642,6 +1752,49 @@ observability:
             all.contains("plus courte que le RPO"),
             "cadence égale au RPO : {all}"
         );
+    }
+
+    #[test]
+    fn stack_inputs_are_declared_never_valued() {
+        let stack = "backend_config: \"backend/{env}.hcl\" }";
+        let with = |inputs: &str| {
+            Spec::from_yaml(&SAMPLE.replace(
+                stack,
+                &format!("backend_config: \"backend/{{env}}.hcl\",\n              {inputs} }}"),
+            ))
+        };
+        let good = with(
+            "variables: { allowed_ssh_cidr: { required: true, description: \"CIDR du bastion\" } },
+              credentials: { AWS_SECRET_ACCESS_KEY: {}, GOOGLE_CREDENTIALS: { multiline: true } }",
+        )
+        .expect("entrées valides");
+        let s = &good.stacks["aws-core"];
+        assert_eq!(
+            s.input("allowed_ssh_cidr").map(|(k, i)| (k, i.required)),
+            Some((InputKind::Variable, true))
+        );
+        assert_eq!(
+            s.input("GOOGLE_CREDENTIALS").map(|(k, i)| (k, i.multiline)),
+            Some((InputKind::Credential, true))
+        );
+        assert_eq!(InputKind::Variable.env_name("x"), "TF_VAR_x");
+        assert_eq!(s.inputs().count(), 3);
+
+        let Err(CoreError::InvalidSpec(errors)) = with(
+            "variables: { Bad-Name: {} }, credentials: { SOCLE_SECRETS_KEY: {}, TF_VAR_x: {}, PATH: {} }",
+        ) else {
+            panic!("noms refusés attendus");
+        };
+        let all = errors.join("\n");
+        assert!(all.contains("variable « Bad-Name » invalide"), "{all}");
+        for refused in ["SOCLE_SECRETS_KEY", "TF_VAR_x", "PATH"] {
+            assert!(
+                all.contains(&format!("identifiant « {refused} » refusé")),
+                "{all}"
+            );
+        }
+        // Une valeur n'a pas sa place dans la spécification.
+        assert!(with("variables: { allowed_ssh_cidr: { value: \"10.0.0.1/32\" } }").is_err());
     }
 
     #[test]
