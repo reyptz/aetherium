@@ -1,0 +1,8 @@
+# Contexte de l'image aetherium-api : le Dockerfile ne lit que Cargo.*, src/
+# et crates/. Ces exclusions évitent d'y copier des artefacts de compilation
+# (crates/shinra-agent/target compilé sous Linux) ou des fichiers locaux.
+**/target/
+.env
+.env.*
+!.env.example
+*.db

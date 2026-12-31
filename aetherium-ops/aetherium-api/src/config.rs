@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -99,6 +100,9 @@ pub struct SocleConfig {
     pub no_scheduler: bool,
     /// Correspondance rôles JWT → équipes socle (`None` = celle par défaut).
     pub role_teams: Option<BTreeMap<String, Vec<String>>>,
+    /// Clé du coffre des entrées de stack (valeurs saisies dans la console).
+    /// Sans clé, la console ne peut rien enregistrer : jamais de repli en clair.
+    pub secrets: Option<Arc<socle::vault::Cipher>>,
 }
 
 /// Configuration du moteur Shinra embarqué.
@@ -475,7 +479,22 @@ fn socle_from_env(env: &Env, mongodb_url: &str) -> anyhow::Result<Option<SocleCo
         workers: usize::try_from(env.in_range("AETHERIUM_SOCLE_WORKERS", 2, 1..=64)?)?,
         no_scheduler: env.flag("AETHERIUM_SOCLE_NO_SCHEDULER", false)?,
         role_teams,
+        secrets: socle_secrets(env)?,
     }))
+}
+
+/// Clé du coffre des entrées de stack : 32 octets en hexadécimal ou en
+/// base64, dans `AETHERIUM_SOCLE_SECRETS_KEY` ou dans le fichier désigné par
+/// `AETHERIUM_SOCLE_SECRETS_KEY_FILE` (secret Docker ou Kubernetes). Une clé
+/// invalide arrête le démarrage.
+fn socle_secrets(env: &Env) -> anyhow::Result<Option<Arc<socle::vault::Cipher>>> {
+    const KEY: &str = "AETHERIUM_SOCLE_SECRETS_KEY";
+    const FILE: &str = "AETHERIUM_SOCLE_SECRETS_KEY_FILE";
+    let inline = env.get(KEY);
+    let file = env.path(FILE);
+    socle::vault::Cipher::from_sources(inline.as_deref(), file.as_deref(), (KEY, FILE))
+        .map(|c| c.map(Arc::new))
+        .map_err(anyhow::Error::msg)
 }
 
 fn shinra_from_env(env: &Env) -> anyhow::Result<ShinraConfig> {
@@ -715,6 +734,38 @@ mod tests {
             let ours = name.starts_with("AETHERIUM_") || name.starts_with("SHINRA_");
             assert!(!ours || text.contains(&name), "{name} n'est pas documentée");
         }
+    }
+
+    /// Une clé de coffre inutilisable arrête le démarrage ; une clé valide
+    /// n'apparaît jamais dans les traces.
+    #[test]
+    fn the_vault_key_is_checked_at_startup() {
+        const KEY: &str = "4f1c0e9a7b3d25e8c6a1f09b7e2d4c3a5b6e8f0a1c2d3e4f5a6b7c8d9e0f1a2b";
+        let spec = concat!(env!("CARGO_MANIFEST_DIR"), "/../socle.yaml");
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut vars = vec![
+                ("AETHERIUM_JWT_SECRET", STRONG),
+                ("AETHERIUM_MONGODB_URL", "mongodb://127.0.0.1/x"),
+                ("AETHERIUM_SOCLE_SPEC", spec),
+            ];
+            vars.extend_from_slice(extra);
+            vars
+        };
+        let short = refusal(&with(&[("AETHERIUM_SOCLE_SECRETS_KEY", "court")]));
+        assert!(short.contains("AETHERIUM_SOCLE_SECRETS_KEY"), "{short}");
+        let both = refusal(&with(&[
+            ("AETHERIUM_SOCLE_SECRETS_KEY", KEY),
+            ("AETHERIUM_SOCLE_SECRETS_KEY_FILE", "/run/secrets/cle"),
+        ]));
+        assert!(both.contains("tous deux"), "{both}");
+        let none = load(&with(&[])).unwrap().socle.unwrap();
+        assert!(none.secrets.is_none());
+        let socle = load(&with(&[("AETHERIUM_SOCLE_SECRETS_KEY", KEY)]))
+            .unwrap()
+            .socle
+            .unwrap();
+        assert!(socle.secrets.is_some());
+        assert!(!format!("{socle:?}").contains(KEY));
     }
 
     #[test]

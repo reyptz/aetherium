@@ -18,7 +18,11 @@
 # Secret : jamais transmis par socle. L'URI de connexion de PBM (utilisateur
 # dédié, rôles backup/restore) est provisionnée sur l'hôte, 0600 root :
 #   /etc/socle/pbm.uri
-- name: "PBM {{ socle_mongodb_action }} — {{ socle_replica_set }} ({{ socle_environment }})"
+#
+# Le nom du play est évalué dès l'analyse, avant les vérifications : sans
+# default(), ansible-core ≥ 2.19 refuse le playbook (y compris --syntax-check)
+# quand socle ne l'a pas lancé.
+- name: "PBM {{ socle_mongodb_action | default('?') }} — {{ socle_replica_set | default('?') }} ({{ socle_environment | default('?') }})"
   hosts: all
   become: true
   vars:

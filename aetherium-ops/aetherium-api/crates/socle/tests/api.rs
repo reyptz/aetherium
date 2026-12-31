@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
-use common::{good_release, harness};
+use common::{SPEC, good_release, harness_with};
 use serde_json::{Value, json};
 use socle::api::{AppState, router};
 use socle::auth::Authenticator;
@@ -24,7 +24,11 @@ struct Api {
 }
 
 async fn api() -> Api {
-    let h = harness().await;
+    api_with(SPEC, |_| {}).await
+}
+
+async fn api_with(spec: &str, tune: impl FnOnce(&mut socle::engine::EngineConfig)) -> Api {
+    let h = harness_with(spec, tune).await;
     let e = &h.engine;
     let (_, admin) = e
         .create_token(
@@ -142,7 +146,11 @@ async fn authentication_is_required() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let (s, _, body) = call(&a.app, "GET", "/api/v1/whoami", Some(&a.admin), None).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(json_of(&body)["is_admin"], true);
+    let who = json_of(&body);
+    assert_eq!(who["is_admin"], true);
+    // Les rôles viennent des liaisons d'accès, pas des noms d'équipes.
+    assert_eq!(who["teams"], serde_json::json!(["platform"]));
+    assert_eq!(who["roles"], serde_json::json!(["admin"]));
 }
 
 #[tokio::test]
@@ -373,4 +381,134 @@ async fn forged_tokens_do_not_flood_the_identity_provider() {
         assert!(verifier.verify(token).await.is_err());
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// Les valeurs saisies dans la console sont écrites, jamais relues : ni la
+/// réponse, ni la liste, ni le journal d'audit ne les renvoient.
+#[tokio::test]
+async fn stack_inputs_are_write_only() {
+    let spec = SPEC.replace(
+        "environments:\n  dev:",
+        "stacks:
+  core:
+    provider: aws-eu
+    path: infra
+    environments: [dev]
+    variables:
+      allowed_ssh_cidr: { required: true }
+    credentials:
+      AWS_SECRET_ACCESS_KEY: {}
+environments:
+  dev:",
+    );
+    let key: Vec<u8> = (1..=32).collect();
+    let cipher = Arc::new(socle::vault::Cipher::new(&key).unwrap());
+    let a = api_with(&spec, |cfg| cfg.secrets = Some(cipher)).await;
+    let base = "/api/v1/stacks/core/environments/dev/inputs";
+    let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+
+    let (s, _, body) = call(&a.app, "GET", base, Some(&a.viewer), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let view = json_of(&body);
+    assert_eq!(view["vault"]["configured"], true);
+    assert_eq!(view["inputs"][0]["name"], "allowed_ssh_cidr");
+    assert_eq!(view["inputs"][0]["env"], "TF_VAR_allowed_ssh_cidr");
+    assert_eq!(view["inputs"][0]["state"], "missing");
+
+    let path = format!("{base}/AWS_SECRET_ACCESS_KEY");
+    for token in [&a.viewer, &a.erp] {
+        let (s, _, _) = call(
+            &a.app,
+            "PUT",
+            &path,
+            Some(token),
+            Some(json!({"value": secret})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+    let (s, _, _) = call(&a.app, "PUT", &path, None, Some(json!({"value": secret}))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // Champ inconnu : refusé plutôt qu'ignoré.
+    let (s, _, _) = call(
+        &a.app,
+        "PUT",
+        &path,
+        Some(&a.admin),
+        Some(json!({"value": secret, "clair": true})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (s, _, body) = call(
+        &a.app,
+        "PUT",
+        &path,
+        Some(&a.admin),
+        Some(json!({"value": secret})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(json_of(&body)["state"], "stored");
+    assert_eq!(json_of(&body)["version"], 1);
+    assert!(!String::from_utf8_lossy(&body).contains(secret));
+
+    let (_, _, body) = call(&a.app, "GET", base, Some(&a.admin), None).await;
+    let listed = String::from_utf8_lossy(&body).to_string();
+    assert!(
+        listed.contains("\"stored\"") && !listed.contains(secret),
+        "{listed}"
+    );
+    let (_, _, body) = call(&a.app, "GET", "/api/v1/audit", Some(&a.admin), None).await;
+    let audit = String::from_utf8_lossy(&body).to_string();
+    assert!(audit.contains("stack_input.set") && !audit.contains(secret));
+
+    let unknown = format!("{base}/AWS_SESSION_TOKEN");
+    let (s, _, _) = call(
+        &a.app,
+        "PUT",
+        &unknown,
+        Some(&a.admin),
+        Some(json!({"value": "x"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    let (s, _, _) = call(&a.app, "DELETE", &path, Some(&a.viewer), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = call(&a.app, "DELETE", &path, Some(&a.admin), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _, _) = call(&a.app, "DELETE", &path, Some(&a.admin), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+/// Sans clé de coffre, rien n'est enregistré, et la console le sait.
+#[tokio::test]
+async fn without_a_vault_key_nothing_is_stored() {
+    let spec = SPEC.replace(
+        "environments:\n  dev:",
+        "stacks:
+  core:
+    provider: aws-eu
+    path: infra
+    environments: [dev]
+    credentials:
+      AWS_SECRET_ACCESS_KEY: {}
+environments:
+  dev:",
+    );
+    let a = api_with(&spec, |_| {}).await;
+    let base = "/api/v1/stacks/core/environments/dev/inputs";
+    let (_, _, body) = call(&a.app, "GET", base, Some(&a.admin), None).await;
+    assert_eq!(json_of(&body)["vault"]["configured"], false);
+    let (s, _, body) = call(
+        &a.app,
+        "PUT",
+        &format!("{base}/AWS_SECRET_ACCESS_KEY"),
+        Some(&a.admin),
+        Some(json!({"value": "secret"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(String::from_utf8_lossy(&body).contains("SOCLE_SECRETS_KEY"));
 }

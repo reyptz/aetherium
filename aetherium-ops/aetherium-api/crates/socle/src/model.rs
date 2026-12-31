@@ -50,6 +50,21 @@ pub struct ApiToken {
     pub last_used_at: Option<DateTime<Utc>>,
 }
 
+/// Entrée de stack enregistrée : ses métadonnées seules. La valeur chiffrée
+/// reste dans le magasin et n'en sort que vers l'exécuteur.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredInput {
+    pub stack: String,
+    pub environment: String,
+    pub name: String,
+    /// Empreinte de la clé qui a chiffré la valeur.
+    pub kid: String,
+    /// Numéro de la valeur (1 à la première saisie, +1 à chaque remplacement).
+    pub version: i64,
+    pub updated_at: DateTime<Utc>,
+    pub updated_by: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MaintenanceStatus {

@@ -54,6 +54,7 @@ serveur, car le demandeur ne peut pas s'approuver lui-même.
 | `SOCLE_OIDC_ISSUER`, `SOCLE_OIDC_AUDIENCE`, `SOCLE_OIDC_GROUPS_CLAIM`, `SOCLE_OIDC_SUBJECT_CLAIM` | authentification SSO |
 | `SOCLE_ALLOWED_PROGRAMS` | liste blanche des outils exécutables (serveur et mode `--local`) |
 | `SOCLE_ENV_PASSTHROUGH` | préfixes de variables supplémentaires transmis aux outils |
+| `SOCLE_SECRETS_KEY` ou `SOCLE_SECRETS_KEY_FILE` | clé du coffre des entrées de stack (32 octets en hexadécimal ou base64) ; dans la passerelle : `AETHERIUM_SOCLE_SECRETS_KEY` ou `AETHERIUM_SOCLE_SECRETS_KEY_FILE` (voir § 3) |
 | `SOCLE_LOG`, `SOCLE_LOG_FORMAT=json` | niveau et format des journaux |
 | `SOCLE_NO_SCHEDULER` | désactive l'ordonnanceur sur un réplica |
 
@@ -132,10 +133,70 @@ versionné sans secret, `backend/<env>.hcl` pour l'état distant verrouillé) :
 
 Identifiants (jamais versionnés, fédérés de préférence) : `TF_VAR_subscription_id`
 + Workload Identity (Azure), `TF_VAR_project_id` + Workload Identity (GCP),
-`TF_VAR_service_name` + `OVH_*` (OVHcloud), `SCW_*` (Scaleway). Les états
+`TF_VAR_service_name` + `OVH_*` (OVHcloud), `SCW_*` (Scaleway). Azure et GCP
+exigent aussi `TF_VAR_api_authorized_cidrs` : les plages (de /24 à /32) qui
+joignent l'API Kubernetes, celle de socle comprise, par exemple
+`export TF_VAR_api_authorized_cidrs='["203.0.113.10/32"]'`. Ces valeurs peuvent
+aussi être saisies dans la console (voir ci-dessous). Sur Azure,
+l'abonnement doit avoir la fonctionnalité `EncryptionAtHost` enregistrée
+(chiffrement à l'hôte des nœuds AKS et des VMs RHEL). Les états
 distants se créent une fois hors Terraform (compte de stockage Azure, bucket
 GCS, buckets S3 OVHcloud/Scaleway). Ajouter un fournisseur = déclarer ses
 cibles et ses stacks dans `socle.yaml` ; aucun code n'est nécessaire.
+
+### Variables et identifiants saisis dans la console
+
+Chaque stack déclare dans `socle.yaml` les noms des entrées qu'elle attend,
+jamais leurs valeurs :
+
+```yaml
+stacks:
+  aws-core:
+    variables:                 # transmises comme TF_VAR_<nom>
+      allowed_ssh_cidr: { required: true, description: "Plage CIDR du bastion" }
+    credentials:               # transmises sous leur nom (AWS_, ARM_, GOOGLE_, OVH_, SCW_…)
+      AWS_SECRET_ACCESS_KEY: { description: "Secret de la clé d'accès IAM" }
+      GOOGLE_CREDENTIALS: { multiline: true }   # contenu JSON sur plusieurs lignes
+```
+
+Un administrateur de l'environnement les saisit dans **Socle → Variables**
+(API : `PUT /stacks/<stack>/environments/<env>/inputs/<nom>`, corps
+`{"value": "…"}`). socle chiffre chaque valeur en AES-256-GCM, avec une clé
+dérivée par HKDF-SHA256 de `SOCLE_SECRETS_KEY`. La stack, l'environnement et le
+nom de l'entrée sont liés au chiffré : une valeur copiée vers une autre entrée
+ne se déchiffre pas. MongoDB (`socle_stack_inputs`) ne contient que ce chiffré.
+La console et l'API n'en renvoient que l'état (enregistrée, fournie par le
+serveur, à renseigner, à ressaisir), la version, l'auteur et la date. Le
+journal d'audit trace `stack_input.set` et `stack_input.deleted`, sans valeur.
+
+Le plan d'une opération ne porte que des références `socle:<stack>/<env>/<nom>`.
+L'exécuteur les déchiffre au lancement de chaque commande Terraform et masque
+les valeurs dans les journaux. Les identifiants vont à `init`, `plan` et
+`apply`, les variables au seul `plan` (l'application reprend le plan approuvé).
+Une entrée `required` absente du coffre et de l'environnement du serveur
+bloque le plan par la porte `variables`. Une détection de dérive bloquée de la
+sorte ne réessaie qu'à l'échéance suivante.
+
+Ordre de priorité : une valeur du coffre l'emporte sur la variable de même nom
+dans l'environnement du serveur. Côté Terraform, une valeur fixée dans
+`env/<env>.tfvars` l'emporte sur `TF_VAR_<nom>` : n'y déclarez pas une
+variable saisie dans la console. Supprimer une valeur rend la main à
+l'environnement du serveur.
+
+Clé du coffre :
+
+```bash
+openssl rand -hex 32 > /etc/socle/secrets.key && chmod 600 /etc/socle/secrets.key
+export SOCLE_SECRETS_KEY_FILE=/etc/socle/secrets.key   # passerelle : AETHERIUM_SOCLE_SECRETS_KEY_FILE
+```
+
+Conservez-la dans le coffre de l'organisation et sauvegardez-la à part des
+sauvegardes MongoDB : sans elle, les valeurs enregistrées sont perdues. Tous
+les réplicas doivent partager la même clé. Sans clé, la console signale le
+coffre non configuré et n'enregistre rien. Une clé invalide arrête le
+démarrage. Pour changer de clé, démarrez avec la nouvelle : les entrées
+passent à l'état « à ressaisir » (empreinte de clé différente) et les plans
+restent bloqués jusqu'à une nouvelle saisie.
 
 ## 4. Sauvegardes, restaurations, exercices
 

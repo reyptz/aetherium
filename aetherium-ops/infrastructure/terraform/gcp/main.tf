@@ -16,6 +16,25 @@ resource "google_compute_network" "main" {
   auto_create_subnetworks = false
 }
 
+# Pare-feu explicite du VPC : toute entrée non autorisée est refusée et
+# journalisée. Priorité la plus basse : les règles que GKE crée lui-même
+# (plan de contrôle, pods, sondes des load balancers) passent avant.
+resource "google_compute_firewall" "deny_all_ingress" {
+  name          = "fw-${local.name}-deny-all-ingress"
+  network       = google_compute_network.main.id
+  direction     = "INGRESS"
+  priority      = 65534
+  source_ranges = ["0.0.0.0/0"]
+
+  deny {
+    protocol = "all"
+  }
+
+  log_config {
+    metadata = "INCLUDE_ALL_METADATA"
+  }
+}
+
 resource "google_compute_subnetwork" "nodes" {
   name                     = "snet-${local.name}-nodes"
   region                   = var.region
@@ -83,6 +102,9 @@ resource "google_container_cluster" "main" {
   initial_node_count       = 1
   deletion_protection      = var.environment == "prod"
   resource_labels          = local.labels
+  # Le trafic entre pods d'un même nœud passe aussi par le VPC : les journaux
+  # de flux du sous-réseau le voient.
+  enable_intranode_visibility = true
 
   ip_allocation_policy {
     cluster_secondary_range_name  = "pods"
@@ -93,6 +115,24 @@ resource "google_container_cluster" "main" {
     enable_private_nodes    = true
     enable_private_endpoint = false
     master_ipv4_cidr_block  = var.master_cidr
+  }
+
+  # Point d'accès public du plan de contrôle (socle, administrateurs) filtré
+  # par plages autorisées ; les nœuds passent par le point d'accès privé.
+  master_authorized_networks_config {
+    dynamic "cidr_blocks" {
+      for_each = var.api_authorized_cidrs
+      content {
+        cidr_block = cidr_blocks.value
+      }
+    }
+  }
+
+  # Pas de certificat client : seules les identités Google s'authentifient.
+  master_auth {
+    client_certificate_config {
+      issue_client_certificate = false
+    }
   }
 
   workload_identity_config {

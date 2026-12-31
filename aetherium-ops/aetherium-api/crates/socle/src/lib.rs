@@ -22,5 +22,6 @@ pub mod notify;
 pub mod runtime;
 pub mod secrets;
 pub mod store;
+pub mod vault;
 
 pub use error::{Error, Result};

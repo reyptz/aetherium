@@ -93,8 +93,8 @@ security-audit: ## Audit CIS en mode controle (aucune modification ; ecart = tac
 cloud-validate: ## Valide toutes les stacks Terraform (AWS, Azure, GCP, OVHcloud, Scaleway)
 	for s in aws azure gcp ovh scaleway; do (cd infrastructure/terraform/$$s && terraform fmt -check -recursive && terraform init -backend=false -input=false && terraform validate) || exit 1; done
 
-checkov: ## Scan de securite du module AWS avec Checkov
-	checkov -d infrastructure/terraform/aws --config-file infrastructure/terraform/aws/.checkov.yaml
+checkov: ## Scan de securite de toutes les stacks Terraform avec Checkov (bloquant, comme la CI)
+	for s in aws azure gcp ovh scaleway; do checkov -d infrastructure/terraform/$$s --config-file infrastructure/terraform/$$s/.checkov.yaml || exit 1; done
 
 # ---------------------------------------------------------------
 # GitOps, SRE et politiques Kubernetes

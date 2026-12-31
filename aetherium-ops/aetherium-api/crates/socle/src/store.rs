@@ -29,9 +29,11 @@ use socle_core::{CoreError, format_ts, now_micros};
 
 use crate::error::{Error, Result};
 use crate::model::{
-    ApiToken, Deployment, LogLine, MaintenanceStatus, MaintenanceWindow, OperationFilter, Versioned,
+    ApiToken, Deployment, LogLine, MaintenanceStatus, MaintenanceWindow, OperationFilter,
+    StoredInput, Versioned,
 };
 use crate::notify::Delivery;
+use crate::vault::Sealed;
 
 const SCHEMA_VERSION: i64 = 1;
 const DEFAULT_DATABASE: &str = "aetherium";
@@ -49,6 +51,8 @@ const LOCKS: &str = "socle_locks";
 const TOKENS: &str = "socle_api_tokens";
 const NOTIFICATIONS: &str = "socle_notifications";
 const META: &str = "socle_meta";
+/// Entrées de stack : valeurs chiffrées (voir `vault`), jamais en clair.
+const STACK_INPUTS: &str = "socle_stack_inputs";
 
 /// Exécute le bloc dans une transaction, rejouée sur erreur passagère
 /// (conflit d'écriture entre réplicas, élection…). Le bloc reçoit la session
@@ -292,6 +296,7 @@ impl Store {
             TOKENS,
             NOTIFICATIONS,
             META,
+            STACK_INPUTS,
         ] {
             if !existing.iter().any(|n| n == name) {
                 match self.db.create_collection(name).await {
@@ -331,6 +336,8 @@ impl Store {
         self.index(LOCKS, doc! { "holder": 1 }, false).await?;
         self.index(LOCKS, doc! { "operation_id": 1 }, false).await?;
         self.index(TOKENS, doc! { "token_hash": 1 }, true).await?;
+        self.index(STACK_INPUTS, doc! { "stack": 1, "environment": 1 }, false)
+            .await?;
         self.index(
             NOTIFICATIONS,
             doc! { "state": 1, "next_attempt_ms": 1 },
@@ -345,6 +352,11 @@ impl Store {
             .upsert(true)
             .await?;
         Ok(())
+    }
+
+    /// Nom de la base (outillage, tests).
+    pub fn database_name(&self) -> &str {
+        self.db.name()
     }
 
     pub async fn ping(&self) -> Result<()> {
@@ -737,6 +749,26 @@ impl Store {
     ) -> Result<Vec<Operation>> {
         let executed = [OpStatus::Succeeded, OpStatus::Failed, OpStatus::RolledBack];
         self.operations_with_status(env, kinds, subject, &executed, limit)
+            .await
+    }
+
+    /// Dernières opérations closes, refus compris : la cadence d'une tâche
+    /// planifiée repart aussi d'un refus (sinon elle serait soumise de
+    /// nouveau à chaque tour de l'ordonnanceur).
+    pub async fn concluded_operations(
+        &self,
+        env: &str,
+        kinds: &[&str],
+        subject: &str,
+        limit: i64,
+    ) -> Result<Vec<Operation>> {
+        let concluded = [
+            OpStatus::Succeeded,
+            OpStatus::Failed,
+            OpStatus::RolledBack,
+            OpStatus::Rejected,
+        ];
+        self.operations_with_status(env, kinds, subject, &concluded, limit)
             .await
     }
 
@@ -1500,6 +1532,130 @@ impl Store {
             .iter()
             .map(Self::token_from_doc)
             .collect()
+    }
+
+    // -----------------------------------------------------------------------
+    // Entrées de stack (valeurs chiffrées)
+    // -----------------------------------------------------------------------
+
+    fn input_id(stack: &str, environment: &str, name: &str) -> String {
+        format!("{stack}/{environment}/{name}")
+    }
+
+    /// Enregistre ou remplace une valeur chiffrée, avec son événement
+    /// d'audit. Le numéro de version est attribué dans la transaction.
+    pub async fn put_stack_input(
+        &self,
+        input: &StoredInput,
+        sealed: &Sealed,
+        audit: AuditDraft,
+    ) -> Result<StoredInput> {
+        let id = Self::input_id(&input.stack, &input.environment, &input.name);
+        in_transaction!(self, s => {
+            let current = self
+                .coll(STACK_INPUTS)
+                .find_one(doc! { "_id": &id })
+                .projection(doc! { "version": 1 })
+                .session(&mut *s)
+                .await?;
+            let version = match &current {
+                Some(d) => get_i64(d, "version")? + 1,
+                None => 1,
+            };
+            let record = StoredInput {
+                version,
+                ..input.clone()
+            };
+            let document = doc! {
+                "_id": &id,
+                "stack": &record.stack,
+                "environment": &record.environment,
+                "name": &record.name,
+                "version": version,
+                "updated_at": format_ts(&record.updated_at),
+                "sealed": {
+                    "scheme": &sealed.scheme,
+                    "kid": &sealed.kid,
+                    "nonce": &sealed.nonce,
+                    "ciphertext": &sealed.ciphertext,
+                },
+                "data": to_data(&record)?,
+            };
+            self.coll(STACK_INPUTS)
+                .replace_one(doc! { "_id": &id }, document)
+                .upsert(true)
+                .session(&mut *s)
+                .await?;
+            self.append_audit_tx(s, audit.clone()).await?;
+            Ok(record)
+        })
+    }
+
+    /// Métadonnées des valeurs enregistrées pour une stack et un environnement.
+    pub async fn list_stack_inputs(
+        &self,
+        stack: &str,
+        environment: &str,
+    ) -> Result<Vec<StoredInput>> {
+        self.find_all(
+            STACK_INPUTS,
+            doc! { "stack": stack, "environment": environment },
+            doc! { "name": 1 },
+            None,
+        )
+        .await?
+        .iter()
+        .map(decode)
+        .collect()
+    }
+
+    /// Valeur chiffrée d'une entrée (pour l'exécuteur, qui seul la déchiffre).
+    pub async fn sealed_stack_input(
+        &self,
+        stack: &str,
+        environment: &str,
+        name: &str,
+    ) -> Result<Option<Sealed>> {
+        let Some(d) = self
+            .coll(STACK_INPUTS)
+            .find_one(doc! { "_id": Self::input_id(stack, environment, name) })
+            .await?
+        else {
+            return Ok(None);
+        };
+        let sealed = d
+            .get_document("sealed")
+            .map_err(|e| Error::internal(format!("entrée {stack}/{environment}/{name} : {e}")))?;
+        Ok(Some(Sealed {
+            scheme: get_str(sealed, "scheme")?,
+            kid: get_str(sealed, "kid")?,
+            nonce: get_str(sealed, "nonce")?,
+            ciphertext: get_str(sealed, "ciphertext")?,
+        }))
+    }
+
+    /// Supprime une valeur, avec son événement d'audit ; `false` si elle
+    /// n'existait pas.
+    pub async fn delete_stack_input(
+        &self,
+        stack: &str,
+        environment: &str,
+        name: &str,
+        audit: AuditDraft,
+    ) -> Result<bool> {
+        let id = Self::input_id(stack, environment, name);
+        in_transaction!(self, s => {
+            let res = self
+                .coll(STACK_INPUTS)
+                .delete_one(doc! { "_id": &id })
+                .session(&mut *s)
+                .await?;
+            let deleted = res.deleted_count == 1;
+            if deleted {
+                self.append_audit_tx(s, audit.clone()).await?;
+            }
+            Ok(deleted)
+        })
     }
 
     pub async fn revoke_token(&self, id: &str, audit: AuditDraft) -> Result<bool> {

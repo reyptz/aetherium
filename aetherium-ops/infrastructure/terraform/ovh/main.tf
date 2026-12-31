@@ -5,19 +5,22 @@ locals {
   name = "${var.project_name}-${var.environment}"
 }
 
-# Bucket des copies de sauvegarde : versionné et chiffré. Activer en plus le
-# verrouillage d'objets (WORM) à la création pour résister aux rançongiciels.
-resource "ovh_cloud_project_storage" "backups" {
+# Bucket des copies de sauvegarde : versionné et chiffré. Le verrouillage
+# d'objets (WORM, bloc object_lock) résiste aux rançongiciels mais se décide à
+# la création : changer object_lock.status ensuite recrée le bucket, copies
+# comprises. La purge restic (forget --prune) devra alors respecter sa durée
+# de rétention.
+resource "ovh_cloud_storage_object_bucket" "backups" {
   service_name = var.service_name
-  region_name  = var.storage_region
+  region       = var.storage_region
   name         = "${local.name}-dr"
 
   versioning = {
-    status = "enabled"
+    status = "ENABLED"
   }
 
   encryption = {
-    sse_algorithm = "AES256"
+    algorithm = "AES256"
   }
 }
 

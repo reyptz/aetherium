@@ -122,7 +122,8 @@ mod tests {
 
     #[tokio::test]
     async fn internal_details_stay_in_the_logs() {
-        let error: ApiError = anyhow::anyhow!("mongodb://admin:secret@db:27017 injoignable").into();
+        // Identifiants factices, au format que les détecteurs de secrets ignorent.
+        let error: ApiError = anyhow::anyhow!("mongodb://user:pass@db:27017 injoignable").into();
         let response = error.into_response();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let body = axum::body::to_bytes(response.into_body(), 4096)
@@ -130,6 +131,9 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(text.contains("référence"), "{text}");
-        assert!(!text.contains("secret"), "{text}");
+        assert!(
+            !text.contains("mongodb") && !text.contains("user:pass"),
+            "{text}"
+        );
     }
 }

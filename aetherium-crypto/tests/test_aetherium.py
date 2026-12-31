@@ -18,7 +18,8 @@ Coverage:
 
 import dataclasses
 import os
-import subprocess
+# Only to start this same interpreter in the fail-closed import tests.
+import subprocess  # nosec B404
 import sys
 
 import pytest
@@ -233,8 +234,9 @@ class TestBackendSelection:
         env.pop("AETHERIUM_ALLOW_STUB", None)
         if allow_stub:
             env["AETHERIUM_ALLOW_STUB"] = "1"
-        return subprocess.run([sys.executable, "-c", code], env=env,
-                              capture_output=True, text=True)
+        # Fixed argv (this interpreter, a constant snippet), no shell, no outside input.
+        return subprocess.run([sys.executable, "-c", code], env=env,  # nosec B603
+                              capture_output=True, text=True, timeout=120, check=False)
 
     def test_fails_closed_without_real_backend(self):
         r = self._import_kem_without_kyber(allow_stub=False)

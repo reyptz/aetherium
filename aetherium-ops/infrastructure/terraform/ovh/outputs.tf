@@ -1,6 +1,6 @@
 output "backup_bucket" {
   description = "Bucket des copies de sauvegarde (dépôt restic secondaire)"
-  value       = ovh_cloud_project_storage.backups.name
+  value       = ovh_cloud_storage_object_bucket.backups.name
 }
 
 output "kube_cluster_id" {

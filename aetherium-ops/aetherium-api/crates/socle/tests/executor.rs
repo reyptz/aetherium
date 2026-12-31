@@ -13,13 +13,17 @@ use axum::response::Redirect;
 use axum::routing::get;
 use serde_json::json;
 use socle::executor::{
-    OpLogger, ProcessRunner, StepContext, StepData, StepRunner, StopReason, StopSignal,
+    InputSource, OpLogger, ProcessRunner, StepContext, StepData, StepRunner, StopReason, StopSignal,
 };
-use socle_core::operation::{FileEdit, Step, StepAction};
+use socle::store::Store;
+use socle_core::operation::{EnvValue, FileEdit, Step, StepAction};
 
 struct Bench {
     runner: ProcessRunner,
     logger: OpLogger,
+    /// Journal relu par les tests de processus (unix).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    store: Store,
     stop: StopSignal,
     request: tokio::sync::watch::Sender<Option<StopReason>>,
     dir: tempfile::TempDir,
@@ -35,7 +39,8 @@ async fn bench(programs: &[&str]) -> Bench {
             Some(programs.iter().map(|p| (*p).to_string()).collect()),
             Vec::new(),
         ),
-        logger: OpLogger::new(store, "op").await.unwrap(),
+        logger: OpLogger::new(store.clone(), "op").await.unwrap(),
+        store,
         stop,
         request,
         dir,
@@ -44,6 +49,14 @@ async fn bench(programs: &[&str]) -> Bench {
 
 impl Bench {
     async fn run(&self, action: StepAction) -> Result<StepData, String> {
+        self.run_with(action, None).await
+    }
+
+    async fn run_with(
+        &self,
+        action: StepAction,
+        inputs: Option<&dyn InputSource>,
+    ) -> Result<StepData, String> {
         let step = Step {
             name: "essai".into(),
             action,
@@ -55,6 +68,7 @@ impl Bench {
             logger: &self.logger,
             data: &data,
             stop: &self.stop,
+            inputs,
         };
         self.runner.run(&step, &ctx).await
     }
@@ -305,6 +319,52 @@ fn exec(program: &str, args: &[&str], timeout_secs: u64) -> StepAction {
 }
 
 // ---------------------------------------------------------------------------
+// Entrées de stack (références `socle:` des plans)
+// ---------------------------------------------------------------------------
+
+/// Coffre simulé : une seule valeur connue.
+struct OneValue(&'static str, &'static str);
+
+#[async_trait::async_trait]
+impl InputSource for OneValue {
+    async fn reveal(&self, reference: &str) -> Result<String, String> {
+        if reference == self.0 {
+            Ok(self.1.into())
+        } else {
+            Err(format!("{reference} : inconnue"))
+        }
+    }
+}
+
+fn exec_with_input(program: &str, args: &[&str], var: &str, reference: &str) -> StepAction {
+    let StepAction::Exec(mut e) = exec(program, args, 30) else {
+        unreachable!()
+    };
+    e.env.insert(
+        var.into(),
+        EnvValue::Secret {
+            secret: reference.into(),
+        },
+    );
+    StepAction::Exec(e)
+}
+
+#[tokio::test]
+async fn a_stack_input_without_its_vault_stops_before_launch() {
+    let b = bench(&["git"]).await;
+    std::fs::create_dir(b.dir.path().join("work")).unwrap();
+    let action = exec_with_input("git", &["--version"], "TF_VAR_x", "socle:core/dev/x");
+    let error = b.run(action.clone()).await.unwrap_err();
+    assert!(
+        error.contains("coffre des entrées de stack indisponible"),
+        "{error}"
+    );
+    let other = OneValue("socle:core/dev/y", "valeur");
+    let error = b.run_with(action, Some(&other)).await.unwrap_err();
+    assert!(error.contains("inconnue"), "{error}");
+}
+
+// ---------------------------------------------------------------------------
 // Processus (groupes et signaux : Unix)
 // ---------------------------------------------------------------------------
 
@@ -333,6 +393,30 @@ mod processes {
             tokio::join!(run, ask).0
         };
         (b, result, started.elapsed())
+    }
+
+    /// La valeur atteint l'outil ; le journal ne la montre jamais.
+    #[tokio::test]
+    async fn a_stack_input_reaches_the_tool_and_never_the_journal() {
+        let b = bench(&["sh"]).await;
+        std::fs::create_dir(b.dir.path().join("work")).unwrap();
+        let secret = "valeur-tres-secrete-42";
+        let action = exec_with_input(
+            "sh",
+            &["-c", "echo \"reçue : $TF_VAR_x\""],
+            "TF_VAR_x",
+            "socle:core/dev/x",
+        );
+        let vault = OneValue("socle:core/dev/x", secret);
+        b.run_with(action, Some(&vault)).await.unwrap();
+        b.logger.flush().await;
+        let lines = b.store.logs("op", 0, 100).await.unwrap();
+        let messages: Vec<&str> = lines.iter().map(|l| l.message.as_str()).collect();
+        assert!(
+            messages.iter().any(|m| m.contains("reçue : ***")),
+            "{messages:?}"
+        );
+        assert!(messages.iter().all(|m| !m.contains(secret)), "{messages:?}");
     }
 
     fn alive(b: &Bench) -> bool {

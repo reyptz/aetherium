@@ -350,6 +350,7 @@ impl Engine {
             resolved.previous_image_ref = Some(c.image_ref());
         }
         resolved.snapshot.clone_from(&snapshot);
+        let inputs = self.input_check(spec, req).await?;
 
         let plan = planner::plan(&PlanContext {
             spec,
@@ -361,6 +362,10 @@ impl Engine {
             current: current.as_ref(),
             infra_plan_summary: infra_summary.as_deref(),
             snapshot: snapshot.as_deref(),
+            stack_inputs: inputs
+                .as_ref()
+                .map(|c| c.stored.as_slice())
+                .unwrap_or_default(),
         })?;
         let open_incidents = self.open_incident_summaries().await?;
         let maintenance_active = self
@@ -378,6 +383,7 @@ impl Engine {
             open_incidents: &open_incidents,
             maintenance_active,
             now,
+            stack_inputs: inputs.as_ref().map(|c| c.problems.as_slice()),
         });
         Ok(Prepared {
             plan_hash: plan.hash(),
@@ -869,6 +875,7 @@ impl Engine {
         };
         let now = self.now();
         let open = self.open_incident_summaries().await?;
+        let inputs = self.input_check(spec, &op.request).await?;
         let report = gates::evaluate(&GateInput {
             env_name,
             env,
@@ -883,6 +890,7 @@ impl Engine {
                 .await?
                 .is_some(),
             now,
+            stack_inputs: inputs.as_ref().map(|c| c.problems.as_slice()),
         });
         let failures: Vec<String> = report
             .results
@@ -913,6 +921,7 @@ impl Engine {
                 logger,
                 data: &progress.data,
                 stop,
+                inputs: Some(&self.vault),
             };
             progress.launched += 1;
             let result = self.runner.run(step, &ctx).await;

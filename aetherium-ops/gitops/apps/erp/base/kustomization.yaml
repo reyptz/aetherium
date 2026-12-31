@@ -6,9 +6,13 @@ resources:
   - service.yaml
   - hpa.yaml
 
-commonLabels:
-  app: erp-app
-  tier: backend
+# Remplace commonLabels (déprécié) à l'identique : les sélecteurs, immuables
+# sur un Deployment existant, gardent les mêmes labels.
+labels:
+  - pairs:
+      app: erp-app
+      tier: backend
+    includeSelectors: true
 
 images:
   - name: erp-app

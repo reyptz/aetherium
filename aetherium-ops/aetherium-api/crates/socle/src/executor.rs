@@ -280,6 +280,15 @@ pub struct StepContext<'a> {
     /// Résultats des étapes précédentes.
     pub data: &'a StepData,
     pub stop: &'a StopSignal,
+    /// Coffre des entrées de stack (références `socle:` des plans).
+    pub inputs: Option<&'a dyn InputSource>,
+}
+
+/// Valeurs des entrées de stack conservées par socle, déchiffrées à la
+/// demande de l'exécuteur, jamais avant.
+#[async_trait]
+pub trait InputSource: Send + Sync {
+    async fn reveal(&self, reference: &str) -> Result<String, String>;
 }
 
 #[async_trait]
@@ -451,7 +460,14 @@ impl ProcessRunner {
             let value = match v {
                 EnvValue::Literal(s) => s.clone(),
                 EnvValue::Secret { secret } => {
-                    let s = self.secrets.resolve(secret).await?;
+                    let s = if secret.starts_with(names::STACK_INPUT_PREFIX) {
+                        ctx.inputs
+                            .ok_or("coffre des entrées de stack indisponible")?
+                            .reveal(secret)
+                            .await?
+                    } else {
+                        self.secrets.resolve(secret).await?
+                    };
                     ctx.logger.register_secret(&s);
                     s
                 }

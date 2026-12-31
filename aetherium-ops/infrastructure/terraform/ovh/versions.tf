@@ -2,9 +2,11 @@ terraform {
   required_version = ">= 1.10.0"
 
   required_providers {
+    # La branche 1.x ne sait pas créer de bucket Object Storage. La stack est
+    # validée avec la 2.27 (ressource ovh_cloud_storage_object_bucket).
     ovh = {
       source  = "ovh/ovh"
-      version = "~> 1.0"
+      version = "~> 2.27"
     }
   }
 
